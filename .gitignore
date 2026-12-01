@@ -1,0 +1,40 @@
+# File: .gitignore
+# Ngày cập nhật: 2026-12-01
+# Chức năng: Không đưa lên git: secret, tài liệu *.md, môi trường venv, file sinh ra khi chạy, chương trình 3proxy.
+
+# Secret (user/pass proxy, mật khẩu trang danh sách, API key). Chỉ đưa file mẫu .env.example lên git.
+.env
+.env.*
+!.env.example
+*.env
+*.pem
+*.key
+*.pfx
+*.p12
+secrets/
+credentials*.json
+
+# Sinh ra khi chạy (3proxy.cfg và danh sách proxy có thể chứa mật khẩu; log ghi user, IP, đích truy cập)
+output/
+state/
+logs/
+*.log
+*.log.*
+3proxy.cfg
+danh_sach_launcher_*.txt
+
+# Tài liệu nội bộ (có IP, thông tin mạng và máy)
+*.md
+
+# Cấu hình riêng của công cụ trên máy
+.claude/
+.vscode/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Chương trình 3proxy tải về, gói cập nhật
+bin/
+*.zip
