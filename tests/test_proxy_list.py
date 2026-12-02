@@ -1,10 +1,12 @@
 """
 File: tests/test_proxy_list.py
-Ngày cập nhật: 2026-12-01
+Ngày cập nhật: 2026-12-02
 Chức năng: Test trang danh sách proxy (proxy_tool.proxy_list, proxy_list_page và đường dẫn trong status_page):
   mật khẩu, giới hạn nhập sai (kể cả nhiều yêu cầu cùng lúc), đọc danh sách, tình trạng sử dụng,
   không lộ dữ liệu khi sai mật khẩu, yêu cầu sai định dạng - qua HTTP thật trên 127.0.0.1.
+  Fallback IPv4 theo cổng + blacklist: cột fallback, lưu + áp dụng, áp dụng lỗi thì trả lại file cũ, khóa thao tác.
 """
+import contextlib
 import http.client
 import json
 import subprocess
@@ -16,16 +18,28 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from proxy_tool import paths, status_page, windows_net
-from proxy_tool.proxy_list import LoginGuard, ProxyListService, build_items, read_proxy_lines
-from proxy_tool.proxy_list_page import LIST_DATA_PATH, LIST_PATH
-from proxy_tool.settings import load_list_password
+from proxy_tool import control, fallback, paths, status_page, windows_net
+from proxy_tool.fallback import FallbackChoice
+from proxy_tool.proxy_list import LoginGuard, ProxyListService, build_items, parse_update, read_proxy_lines
+from proxy_tool.proxy_list_page import LIST_DATA_PATH, LIST_PATH, LIST_UPDATE_PATH
+from proxy_tool.settings import Settings, load_list_password
 
 NOW = datetime(2026, 12, 1, 3, 0, 0, tzinfo=timezone.utc)
 LAN_IP = "192.168.0.174"
 PASSWORD = "mật-khẩu-thử"
 STATE = {"status": "running", "proxy_type": "socks5", "lan_ip": LAN_IP}
 LINES = [f"{LAN_IP}:{port}:user_x:secret_x" for port in (10001, 10002, 10003)]
+SETTINGS = Settings(interface="Wi-Fi", lan_ip="", count=3, start_port=10001, proxy_type="socks5")
+
+
+class LockedOut:
+    """Khóa thao tác đang bị watchdog / setup giữ."""
+
+    def __enter__(self):
+        raise control.LockTimeout("bận")
+
+    def __exit__(self, *exc):
+        return False
 
 
 class FakeNet:
@@ -97,10 +111,23 @@ class ProxyListBase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         paths.list_file("socks5").write_text("\n".join(LINES) + "\n", encoding="ascii")
+        self.choice_file = Path(tmp.name) / "ipv4_fallback.json"
+        self.applied = []
+        self.events = []
 
-    def service(self, net=None, reader=None, password=PASSWORD, state=STATE):
+    def apply_ok(self, settings, choice):
+        self.applied.append(choice)
+        return 4321
+
+    def service(self, net=None, reader=None, password=PASSWORD, state=STATE, applier="ok", lock_factory=None):
+        if applier == "ok":
+            applier = self.apply_ok
         return ProxyListService(net=net or FakeNet([]), log_reader=reader or FakeReader(),
-                                get_password=lambda: password, get_state=lambda: state, now=lambda: NOW)
+                                get_password=lambda: password, get_state=lambda: state, now=lambda: NOW,
+                                get_settings=lambda: SETTINGS, applier=applier,
+                                lock_factory=lock_factory or contextlib.nullcontext,
+                                notify=lambda level, text: self.events.append((level, text)),
+                                choice_file=self.choice_file)
 
 
 class ProxyListServiceTest(ProxyListBase):
@@ -151,15 +178,98 @@ class ProxyListServiceTest(ProxyListBase):
         self.assertIn("5 phút", data["error"])
 
     def test_stopped_and_missing_file(self):
-        self.assertEqual(self.service(state=None).handle("a", PASSWORD), (200, {"items": []}))
+        self.assertEqual(self.service(state=None).handle("a", PASSWORD),
+                         (200, {"items": [], "blacklist": [], "can_edit": True}))
+        self.assertFalse(self.service(state=None, applier=None).handle("a", PASSWORD)[1]["can_edit"])
         paths.list_file("socks5").unlink()
         code, data = self.service().handle("a", PASSWORD)
         self.assertEqual((code, set(data)), (500, {"error"}))
 
 
+class FallbackUpdateTest(ProxyListBase):
+    def update(self, service, **change):
+        return service.update("192.168.0.60", dict(password=PASSWORD, **change))
+
+    def test_items_show_port_and_fallback(self):
+        fallback.save_choice(self.choice_file, FallbackChoice(frozenset({10002}), ("abc.com",)))
+        code, data = self.service().handle("a", PASSWORD)
+        self.assertEqual(code, 200)
+        self.assertEqual([(i["port"], i["fallback"]) for i in data["items"]], [(10001, False), (10002, True), (10003, False)])
+        self.assertEqual(data["blacklist"], ["abc.com"])
+
+    def test_enable_saves_applies_and_returns_new_data(self):
+        code, data = self.update(self.service(), enable=[10001, 10003])
+        self.assertEqual(code, 200)
+        self.assertEqual([i["fallback"] for i in data["items"]], [True, False, True])
+        self.assertIn("bật fallback 2 proxy", data["message"])
+        self.assertEqual(self.applied, [FallbackChoice(frozenset({10001, 10003}))])
+        self.assertEqual(fallback.load_choice(self.choice_file, SETTINGS).ports, frozenset({10001, 10003}))
+        self.assertEqual(self.events[-1][0], "repair")
+        self.assertNotIn(PASSWORD, json.dumps(self.events, ensure_ascii=False))
+
+    def test_blacklist_saved(self):
+        code, data = self.update(self.service(), blacklist=["*.ABC.com", "xyz.vn"])
+        self.assertEqual((code, data["blacklist"]), (200, ["abc.com", "xyz.vn"]))
+        self.assertEqual(self.applied[-1].blacklist, ("abc.com", "xyz.vn"))
+
+    def test_no_change_does_not_restart(self):
+        code, data = self.update(self.service(), disable=[10001])
+        self.assertEqual((code, data["message"], self.applied), (200, "Không có gì thay đổi.", []))
+
+    def test_apply_failure_restores_old_file(self):
+        def broken(settings, choice):
+            raise RuntimeError("3proxy không chạy")
+        old = FallbackChoice(frozenset({10002}), ("old.com",))
+        fallback.save_choice(self.choice_file, old)
+        code, data = self.update(self.service(applier=broken), enable=[10001], blacklist=[])
+        self.assertEqual(code, 500)
+        self.assertIn("giữ cấu hình cũ", data["error"])
+        self.assertEqual(fallback.load_choice(self.choice_file, SETTINGS), old)
+        self.assertEqual(self.events[-1][0], "error")
+        # chưa có file trước đó -> lỗi thì xóa file vừa ghi
+        self.choice_file.unlink()
+        self.update(self.service(applier=broken), enable=[10001])
+        self.assertFalse(self.choice_file.exists())
+
+    def test_stopped_proxy_only_saves(self):
+        code, data = self.update(self.service(state=None), enable=[10002])
+        self.assertEqual(code, 200)
+        self.assertIn("chưa áp dụng", data["message"])
+        self.assertEqual(self.applied, [])
+        self.assertEqual(fallback.load_choice(self.choice_file, SETTINGS).ports, frozenset({10002}))
+
+    def test_rejected_requests_change_nothing(self):
+        service = self.service()
+        cases = [
+            (dict(enable=[20001]), 400),       # cổng không có trong danh sách
+            (dict(blacklist=["http://x"]), 400),
+        ]
+        for change, expected in cases:
+            self.assertEqual(self.update(service, **change)[0], expected, change)
+        self.assertEqual(service.update("a", {"password": "sai", "enable": [10001]})[0], 401)
+        self.assertEqual(service.update("a", {"password": PASSWORD})[0], 400)
+        self.assertEqual(self.update(self.service(applier=None), enable=[10001])[0], 403)
+        self.assertEqual(self.update(self.service(lock_factory=LockedOut), enable=[10001])[0], 409)
+        self.assertEqual(self.applied, [])
+        self.assertFalse(self.choice_file.exists())
+
+    def test_wrong_password_counts_towards_lock(self):
+        service = self.service()
+        for _ in range(5):
+            service.update("a", {"password": "sai", "enable": [10001]})
+        self.assertEqual(service.handle("a", PASSWORD)[0], 429)
+
+    def test_parse_update(self):
+        self.assertIsNotNone(parse_update({"password": "x", "enable": [1]}))
+        for bad in (None, [], {"enable": [1]}, {"password": 1, "enable": [1]}, {"password": "x"},
+                    {"password": "x", "enable": 1}, {"password": "x", "blacklist": "a.com"},
+                    {"password": "x", "enable": [1], "khac": 1}):
+            self.assertIsNone(parse_update(bad), bad)
+
+
 class HttpTest(ProxyListBase):
-    def start(self, get_proxy_list, subnet=""):
-        server = status_page.make_server("127.0.0.1", 0, lambda: {"overall": "ok"}, lambda: subnet, None, get_proxy_list)
+    def start(self, get_proxy_list, subnet="", update=None):
+        server = status_page.make_server("127.0.0.1", 0, lambda: {"overall": "ok"}, lambda: subnet, None, get_proxy_list, update)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -216,6 +326,32 @@ class HttpTest(ProxyListBase):
             self.assertEqual(self.request(port, "POST", LIST_DATA_PATH, body.encode("utf-8"), headers)[0], expected, body[:30])
         self.assertEqual(self.request(port, "POST", LIST_DATA_PATH, None, dict(json_type, **{"Content-Length": "999999"}))[0], 413)
         handler.assert_not_called()
+
+    def test_update_route(self):
+        service = self.service()
+        port = self.start(service.handle, update=service.update)
+        json_type = {"Content-Type": "application/json"}
+        code, page, _ = self.request(port, "GET", LIST_PATH)
+        self.assertIn(LIST_UPDATE_PATH, page)
+        self.assertNotIn("__UPDATE_PATH__", page)
+        body = json.dumps({"password": PASSWORD, "enable": [10002]})
+        code, text, _ = self.request(port, "POST", LIST_UPDATE_PATH, body, json_type)
+        self.assertEqual(code, 200)
+        self.assertEqual([i["fallback"] for i in json.loads(text)["items"]], [False, True, False])
+        # blacklist dài hơn giới hạn của trang xem danh sách vẫn gửi được
+        domains = [f"site{i}.example.com" for i in range(200)]
+        body = json.dumps({"password": PASSWORD, "blacklist": domains})
+        self.assertGreater(len(body), status_page.MAX_POST_BYTES)
+        self.assertEqual(self.request(port, "POST", LIST_UPDATE_PATH, body, json_type)[0], 200)
+        self.assertEqual(self.request(port, "POST", LIST_UPDATE_PATH, "[]", json_type)[0], 400)
+        self.assertEqual(self.request(port, "POST", LIST_UPDATE_PATH, None,
+                                      dict(json_type, **{"Content-Length": "999999"}))[0], 413)
+
+    def test_update_route_disabled(self):
+        port = self.start(self.service().handle)
+        body = json.dumps({"password": PASSWORD, "enable": [10002]})
+        self.assertEqual(self.request(port, "POST", LIST_UPDATE_PATH, body, {"Content-Type": "application/json"})[0], 404)
+        self.assertEqual(self.applied, [])
 
     def test_disabled_or_outside_lan(self):
         port = self.start(None)

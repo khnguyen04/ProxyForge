@@ -1,7 +1,8 @@
 """
 File: proxy_tool/status_page.py
-Ngày cập nhật: 2026-12-01
-Chức năng: Trang trạng thái của watchdog trong LAN (http://<IP LAN>:9999). Chỉ đọc.
+Ngày cập nhật: 2026-12-02
+Chức năng: Trang trạng thái của watchdog trong LAN (http://<IP LAN>:9999). Chỉ đọc, trừ fallback IPv4 / blacklist
+  sửa qua POST "/danh-sach/cap-nhat" (phải kèm PROXY_LIST_PASS).
   Không hiện user / pass, trừ trang "/danh-sach" (phải nhập đúng PROXY_LIST_PASS trong .env).
   Chỉ trả lời máy trong dải LAN (và chính máy này); tường lửa cũng chỉ mở cổng cho dải LAN.
   Đường dẫn: "/" = trang HTML (tự làm mới 30 giây), "/status.json" = dữ liệu thô,
@@ -17,8 +18,9 @@ Các hàm chính:
   - read_log_tail(path, max_lines, max_bytes): đọc các dòng cuối của file log
   - render_log_html(lines, now): dựng trang /log
   - is_client_allowed(client_ip, subnet): máy gọi có được xem trang không
+  - parse_json_object(body): nội dung POST dạng đối tượng JSON (None = sai định dạng)
   - parse_password(body): lấy mật khẩu từ nội dung POST (None = sai định dạng)
-  - make_server(host, port, get_status, get_subnet, get_log_lines, get_proxy_list): tạo HTTP server (chưa chạy)
+  - make_server(host, port, get_status, get_subnet, get_log_lines, get_proxy_list, update_proxy_list): tạo HTTP server (chưa chạy)
 """
 from __future__ import annotations
 
@@ -31,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .operator_guide import operator_hint, render_guide_html
-from .proxy_list_page import LIST_DATA_PATH, LIST_PATH, render_list_html
+from .proxy_list_page import LIST_DATA_PATH, LIST_PATH, LIST_UPDATE_PATH, render_list_html
 from .proxy_usage import relative_text
 
 # CSS chung cho trang phụ (/huong-dan, /danh-sach)
@@ -60,6 +62,7 @@ REFRESH_SECONDS = 30
 LOG_MAX_LINES = 300
 LOG_MAX_BYTES = 200_000
 MAX_POST_BYTES = 2048
+MAX_UPDATE_BYTES = 65536  # yêu cầu sửa fallback / blacklist (tối đa 500 tên miền)
 REQUEST_TIMEOUT = 15  # giây chờ máy gọi gửi dữ liệu
 
 
@@ -241,19 +244,27 @@ def is_client_allowed(client_ip: str, subnet: str) -> bool:
     return address.is_private
 
 
-def parse_password(body: bytes) -> str | None:
+def parse_json_object(body: bytes) -> dict | None:
+    """Nội dung POST phải là 1 đối tượng JSON (None = sai định dạng)."""
     try:
         data = json.loads(body)
     except (ValueError, RecursionError):
         return None
-    password = data.get("password") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def parse_password(body: bytes) -> str | None:
+    data = parse_json_object(body)
+    password = data.get("password") if data is not None else None
     return password if isinstance(password, str) else None
 
 
-def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None, get_proxy_list=None) -> ThreadingHTTPServer:
+def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None, get_proxy_list=None,
+                update_proxy_list=None) -> ThreadingHTTPServer:
     """get_status() -> dict trạng thái; get_subnet() -> dải LAN được xem trang ("" = mọi dải riêng);
     get_log_lines() -> các dòng log cho trang /log (None = không có trang /log);
-    get_proxy_list(ip máy gọi, mật khẩu) -> (mã HTTP, dict) cho trang /danh-sach (None = không có trang này)."""
+    get_proxy_list(ip máy gọi, mật khẩu) -> (mã HTTP, dict) cho trang /danh-sach (None = không có trang này);
+    update_proxy_list(ip máy gọi, dict yêu cầu) -> (mã HTTP, dict): lưu fallback / blacklist (None = không cho sửa)."""
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "proxy-watchdog"
@@ -293,7 +304,11 @@ def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None
             if not is_client_allowed(self.client_address[0], get_subnet()):
                 self._send_json(403, {"error": "Chỉ máy trong LAN được xem."})
                 return
-            if self.path != LIST_DATA_PATH or get_proxy_list is None:
+            if self.path == LIST_DATA_PATH and get_proxy_list is not None:
+                limit = MAX_POST_BYTES
+            elif self.path == LIST_UPDATE_PATH and update_proxy_list is not None:
+                limit = MAX_UPDATE_BYTES
+            else:
                 self._send_json(404, {"error": "Không có trang này."})
                 return
             # Bắt buộc JSON: trang web lạ không gửi được yêu cầu này bằng form thường
@@ -301,13 +316,20 @@ def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None
             if self.headers.get_content_type() != "application/json" or not (length.isascii() and length.isdigit()):
                 self._send_json(400, {"error": "Yêu cầu không hợp lệ."})
                 return
-            if len(length) > 9 or int(length) > MAX_POST_BYTES:
+            if len(length) > 9 or int(length) > limit:
                 self._send_json(413, {"error": "Yêu cầu quá lớn."})
                 return
             try:
                 body = self.rfile.read(int(length))
             except OSError:  # máy gọi ngắt kết nối hoặc gửi quá chậm
                 self.close_connection = True
+                return
+            if self.path == LIST_UPDATE_PATH:
+                data = parse_json_object(body)
+                if data is None:
+                    self._send_json(400, {"error": "Yêu cầu không hợp lệ."})
+                    return
+                self._send_json(*update_proxy_list(self.client_address[0], data))
                 return
             password = parse_password(body)
             if password is None:

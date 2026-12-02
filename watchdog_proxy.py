@@ -1,13 +1,14 @@
 """
 File: watchdog_proxy.py
-Ngày cập nhật: 2026-12-01
+Ngày cập nhật: 2026-12-02
 Chức năng: Watchdog tự kiểm tra / tự sửa proxy + trang trạng thái trong LAN (xem WATCHDOG.md).
   Chạy liên tục bằng tài khoản SYSTEM (Task Scheduler, cài bằng install_watchdog.py):
   - Mỗi WATCHDOG_INTERVAL giây (mặc định 5 phút; chờ mạng / đang setup thì 1 phút): quan sát -> quyết định
     (proxy_tool/watchdog_logic.py) -> sửa theo mức nhẹ nhất, giữ IPv6 cũ khi được -> kiểm tra lại, ghi "Đã ổn".
   - Trang trạng thái http://<IP LAN>:WATCHDOG_PORT (mặc định 9999), chỉ cho dải LAN, không hiện user / pass;
     /log = các dòng cuối của logs\\watchdog.log;
-    /danh-sach = danh sách proxy có user / pass + tình trạng sử dụng (phải nhập PROXY_LIST_PASS trong .env).
+    /danh-sach = danh sách proxy có user / pass + tình trạng sử dụng (phải nhập PROXY_LIST_PASS trong .env),
+    bật / tắt fallback IPv4 theo từng proxy + sửa blacklist (lưu xong chạy lại 3proxy, giữ IPv6; make_list_service).
   - Mở cổng trang thất bại = đã có watchdog khác chạy -> thoát (không chạy 2 bản).
   - Log: logs\\watchdog.log (xoay vòng). Trạng thái + lịch sử: state\\watchdog_status.json.
 Các hàm / class chính:
@@ -32,6 +33,7 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import apply_config
 import setup_proxy
 from proxy_tool import checker, control, paths, process_tools, proxy_config, windows_net
 from proxy_tool import state as state_store
@@ -405,14 +407,27 @@ def run_once() -> int:
     return 0 if status in (Status.OK, Status.STOPPED) else 1
 
 
+def make_list_service(logger: logging.Logger, store: StatusStore) -> ProxyListService:
+    """Trang /danh-sach: xem danh sách + sửa fallback IPv4 theo cổng / blacklist (lưu xong chạy lại 3proxy, giữ IPv6)."""
+    def notify(level: str, text: str) -> None:
+        store.add_event(level, text)
+        (logger.error if level == "error" else logger.info)(text)
+
+    def applier(settings, choice) -> int:
+        return apply_config.apply_to_running(settings, choice, log=lambda message: logger.info("[trang] %s", message))
+
+    return ProxyListService(get_settings=Watchdog._load_settings, applier=applier, notify=notify)
+
+
 def run_service() -> int:
     logger = make_logger(console=False)
     port = _safe_settings_value("watchdog_port", DEFAULT_WATCHDOG_PORT)
     interval = _safe_settings_value("watchdog_interval", DEFAULT_WATCHDOG_INTERVAL)
     store = StatusStore(paths.WATCHDOG_STATUS_FILE)
+    list_service = make_list_service(logger, store)
     try:
         server = make_server("0.0.0.0", port, store.snapshot, store.subnet,
-                             lambda: read_log_tail(paths.WATCHDOG_LOG_FILE), ProxyListService().handle)
+                             lambda: read_log_tail(paths.WATCHDOG_LOG_FILE), list_service.handle, list_service.update)
     except OSError as exc:
         logger.warning("Không mở được cổng %s (%s) - có thể đã có watchdog khác đang chạy. Thoát.", port, exc)
         return 0

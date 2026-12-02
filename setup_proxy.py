@@ -1,6 +1,6 @@
 """
 File: setup_proxy.py
-Ngày cập nhật: 2026-11-25
+Ngày cập nhật: 2026-12-02
 Chức năng: Tạo hệ thống IPv6 proxy bằng 3proxy trên Windows (viết lại từ script gốc của người dùng).
   Các bước: kiểm tra cấu hình -> gỡ lần chạy trước (nếu có) -> nhận diện dải /64 của card
   -> sinh IPv6 ngẫu nhiên -> gắn vào card (skipassource, MODE="test" thì gắn tạm)
@@ -15,7 +15,7 @@ Các hàm chính:
   - cleanup_previous_run(): gỡ lần chạy trước theo file trạng thái
   - detect_network(settings): IP LAN, dải LAN, dải IPv6 /64
   - check_ports(settings): cổng không bị Windows giữ riêng / không bị chương trình khác dùng
-  - write_outputs(...): ghi 3proxy.cfg và file danh sách cho Launcher
+  - write_outputs(...): ghi 3proxy.cfg (kèm fallback IPv4 theo cổng, đọc state\\ipv4_fallback.json) và file danh sách cho Launcher
   - rollback(state): hoàn tác khi lỗi
 Cách chạy (PowerShell "Run as administrator", tại thư mục dự án):
   .venv\\Scripts\\python -X utf8 setup_proxy.py
@@ -27,7 +27,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from proxy_tool import control, ip_tools, paths, process_tools, proxy_config, windows_net
+from proxy_tool import control, fallback, ip_tools, paths, process_tools, proxy_config, windows_net
 from proxy_tool import state as state_store
 from proxy_tool.settings import Settings, load_settings, validate_settings
 from proxy_tool.teardown import remove_generated_files, teardown
@@ -123,13 +123,16 @@ def check_ports(settings: Settings) -> None:
         raise SetupError(f"{len(busy)} cổng đang bị chương trình khác dùng (vd {busy[0]}). Đổi PORT_BAT_DAU.")
 
 
-def write_outputs(settings: Settings, entries, lan_ip: str, lan_subnet: str) -> list[str]:
-    """Ghi 3proxy.cfg + danh sách proxy. Trả về đường dẫn tương đối các file đã ghi."""
+def write_outputs(settings: Settings, entries, lan_ip: str, lan_subnet: str, choice=None) -> list[str]:
+    """Ghi 3proxy.cfg + danh sách proxy. Trả về đường dẫn tương đối các file đã ghi.
+    choice: lựa chọn fallback IPv4 (None = đọc state\\ipv4_fallback.json, chưa có thì theo config.py)."""
     paths.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     paths.LOG_DIR.mkdir(parents=True, exist_ok=True)
     generated_at = datetime.now().isoformat(timespec="seconds")
+    if choice is None:
+        choice = fallback.load_choice(paths.FALLBACK_FILE, settings)
     files: dict[Path, str] = {
-        paths.CFG_FILE: proxy_config.build_3proxy_config(settings, entries, lan_ip, lan_subnet, generated_at),
+        paths.CFG_FILE: proxy_config.build_3proxy_config(settings, entries, lan_ip, lan_subnet, generated_at, choice),
     }
     user, password = (settings.proxy_user, settings.proxy_pass) if settings.use_auth else ("", "")
     for kind, enabled in (("http", settings.has_http), ("socks5", settings.has_socks)):

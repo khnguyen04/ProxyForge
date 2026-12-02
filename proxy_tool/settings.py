@@ -1,13 +1,16 @@
 """
 File: proxy_tool/settings.py
-Ngày cập nhật: 2026-12-01
+Ngày cập nhật: 2026-12-02
 Chức năng: Đọc cấu hình từ config.py + .env, kiểm tra hợp lệ, tính toán cổng HTTP / SOCKS5.
-  Biến của watchdog (WATCHDOG_PORT, WATCHDOG_INTERVAL) có giá trị mặc định khi config.py không khai báo.
+  Biến của watchdog (WATCHDOG_PORT, WATCHDOG_INTERVAL) và fallback IPv4 (IPV4_FALLBACK, IPV4_FALLBACK_BLACKLIST)
+  có giá trị mặc định khi config.py không khai báo. 2 biến fallback chỉ là mặc định: trang /danh-sach lưu lựa chọn
+  theo từng cổng vào state\\ipv4_fallback.json và lựa chọn đó được ưu tiên.
 Các hàm / class chính:
   - Settings: cấu hình đã chuẩn hóa (kèm các hàm tính cổng)
   - parse_dotenv(text): đọc nội dung file .env thành dict
   - load_settings(config_module, env_file): tạo Settings từ config.py + .env
   - load_list_password(env_file): mật khẩu xem trang danh sách proxy (PROXY_LIST_PASS), "" = chưa đặt
+  - normalize_domain(text): chuẩn hóa 1 tên miền trong blacklist ("*.ABC.com." -> "abc.com"), "" = không hợp lệ
   - validate_settings(settings): trả về danh sách lỗi (rỗng = hợp lệ)
 """
 from __future__ import annotations
@@ -31,6 +34,8 @@ MIN_WATCHDOG_INTERVAL = 60
 # Giới hạn ký tự để không phá cú pháp 3proxy.cfg và định dạng ip:port:user:pass
 USER_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 PASS_PATTERN = re.compile(r"^[A-Za-z0-9._@!%+=~-]{1,64}$")
+# Tên miền trong blacklist fallback: chỉ chữ thường, số, "-" và ít nhất 1 dấu chấm (không ghi IP, không ký tự đại diện giữa tên)
+DOMAIN_PATTERN = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,21 @@ class Settings:
     proxy_pass: str = ""
     watchdog_port: int = DEFAULT_WATCHDOG_PORT
     watchdog_interval: int = DEFAULT_WATCHDOG_INTERVAL
+    # MẶC ĐỊNH khi trang /danh-sach chưa lưu lần nào (state\ipv4_fallback.json, xem proxy_tool/fallback.py).
+    # True: mọi cổng bật fallback - đích không có IPv6 thì đi ra bằng IPv4 của máy (mọi proxy chung 1 IP công khai IPv4)
+    ipv4_fallback: bool = False
+    # Tên miền KHÔNG được fallback (kèm mọi tên miền con): không có IPv6 thì chặn luôn
+    ipv4_fallback_blacklist: tuple = ()
+
+    @property
+    def fallback_blacklist_domains(self) -> list[str]:
+        """Blacklist đã chuẩn hóa, bỏ trùng, giữ thứ tự (bỏ qua mục không hợp lệ - validate_settings đã báo lỗi)."""
+        domains: list[str] = []
+        for item in self.ipv4_fallback_blacklist:
+            domain = normalize_domain(item)
+            if domain and domain not in domains:
+                domains.append(domain)
+        return domains
 
     @property
     def use_auth(self) -> bool:
@@ -91,6 +111,19 @@ class Settings:
                 if port is not None:
                     ports.append(port)
         return sorted(ports)
+
+
+def normalize_domain(text) -> str:
+    """Chuẩn hóa 1 tên miền blacklist: bỏ khoảng trắng, "*." / "." ở đầu, "." ở cuối, đổi chữ thường. "" = không hợp lệ."""
+    if not isinstance(text, str):
+        return ""
+    domain = text.strip().lower()
+    if domain.startswith("*."):
+        domain = domain[2:]
+    domain = domain.strip(".")
+    if not DOMAIN_PATTERN.match(domain) or domain.rsplit(".", 1)[-1].isdigit():  # nhãn cuối toàn số = địa chỉ IP
+        return ""
+    return domain
 
 
 def parse_dotenv(text: str) -> dict[str, str]:
@@ -137,7 +170,16 @@ def load_settings(config_module: ModuleType | None = None, env_file: Path | None
         proxy_pass=env_value("PROXY_PASS"),
         watchdog_port=cfg("WATCHDOG_PORT", DEFAULT_WATCHDOG_PORT),
         watchdog_interval=cfg("WATCHDOG_INTERVAL", DEFAULT_WATCHDOG_INTERVAL),
+        ipv4_fallback=cfg("IPV4_FALLBACK", False),
+        ipv4_fallback_blacklist=_as_tuple(cfg("IPV4_FALLBACK_BLACKLIST", ())),
     )
+
+
+def _as_tuple(value):
+    """list / tuple / set -> tuple (để Settings bất biến). Kiểu khác giữ nguyên cho validate_settings báo lỗi."""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return tuple(value)
+    return value
 
 
 def load_list_password(env_file: Path) -> str:
@@ -205,4 +247,16 @@ def validate_settings(settings: Settings) -> list[str]:
         errors.append("WATCHDOG_PORT trùng với một cổng proxy. Chọn cổng khác.")
     if not _is_int(settings.watchdog_interval) or settings.watchdog_interval < MIN_WATCHDOG_INTERVAL:
         errors.append(f"WATCHDOG_INTERVAL phải là số nguyên (giây) >= {MIN_WATCHDOG_INTERVAL}.")
+
+    if not isinstance(settings.ipv4_fallback, bool):
+        errors.append("IPV4_FALLBACK phải là True hoặc False.")
+    if not isinstance(settings.ipv4_fallback_blacklist, tuple):
+        errors.append('IPV4_FALLBACK_BLACKLIST phải là danh sách, vd ["abc.com", "xyz.vn"].')
+    else:
+        bad = [str(item) for item in settings.ipv4_fallback_blacklist if not normalize_domain(item)]
+        if bad:
+            errors.append(
+                f"IPV4_FALLBACK_BLACKLIST có tên miền không hợp lệ: {', '.join(bad[:3])}"
+                " (chỉ ghi tên miền như abc.com, không ghi IP, http:// hay đường dẫn)."
+            )
     return errors

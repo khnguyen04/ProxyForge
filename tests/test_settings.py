@@ -1,14 +1,14 @@
 """
 File: tests/test_settings.py
-Ngày cập nhật: 2026-11-25
-Chức năng: Test đọc .env, tải cấu hình, tính cổng và kiểm tra hợp lệ (proxy_tool.settings).
+Ngày cập nhật: 2026-12-02
+Chức năng: Test đọc .env, tải cấu hình, tính cổng, fallback IPv4 / blacklist và kiểm tra hợp lệ (proxy_tool.settings).
 """
 import tempfile
 import types
 import unittest
 from pathlib import Path
 
-from proxy_tool.settings import Settings, load_settings, parse_dotenv, validate_settings
+from proxy_tool.settings import Settings, load_settings, normalize_domain, parse_dotenv, validate_settings
 
 
 def make(**overrides) -> Settings:
@@ -121,6 +121,41 @@ class WatchdogSettingsTest(unittest.TestCase):
         self.assertTrue(validate_settings(make(watchdog_interval=10)))
         errors = validate_settings(make(proxy_type="socks5", watchdog_port=10005))
         self.assertTrue(any("trùng" in error for error in errors))
+
+
+class FallbackSettingsTest(unittest.TestCase):
+    def test_defaults_when_config_has_no_fallback_vars(self):
+        module = types.SimpleNamespace(CARD_MANG="Wi-Fi", SO_LUONG_PROXY=10, PORT_BAT_DAU=10001)
+        settings = load_settings(module, None)
+        self.assertFalse(settings.ipv4_fallback)
+        self.assertEqual(settings.ipv4_fallback_blacklist, ())
+        self.assertEqual(validate_settings(settings), [])
+
+    def test_read_from_config(self):
+        module = types.SimpleNamespace(CARD_MANG="Wi-Fi", SO_LUONG_PROXY=10, PORT_BAT_DAU=10001,
+                                       IPV4_FALLBACK=True, IPV4_FALLBACK_BLACKLIST=["ABC.com", "*.xyz.vn", "abc.com"])
+        settings = load_settings(module, None)
+        self.assertTrue(settings.ipv4_fallback)
+        self.assertEqual(settings.fallback_blacklist_domains, ["abc.com", "xyz.vn"])
+        self.assertEqual(validate_settings(settings), [])
+
+    def test_normalize_domain(self):
+        self.assertEqual(normalize_domain(" *.Sub.ABC.com. "), "sub.abc.com")
+        self.assertEqual(normalize_domain(".abc.com"), "abc.com")
+        for bad in ("abc", "http://abc.com", "abc.com/path", "a_b.com", "192.168.0.1", "*abc.com", "", 5, None):
+            self.assertEqual(normalize_domain(bad), "", bad)
+
+    def test_invalid_values(self):
+        self.assertTrue(any("IPV4_FALLBACK phải" in e for e in validate_settings(make(ipv4_fallback="yes"))))
+        self.assertTrue(any("danh sách" in e for e in validate_settings(make(ipv4_fallback_blacklist="abc.com"))))
+        errors = validate_settings(make(ipv4_fallback=True, ipv4_fallback_blacklist=("abc.com", "1.2.3.4")))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("1.2.3.4", errors[0])
+
+    def test_string_in_config_is_reported_not_split(self):
+        module = types.SimpleNamespace(CARD_MANG="Wi-Fi", SO_LUONG_PROXY=10, PORT_BAT_DAU=10001,
+                                       IPV4_FALLBACK_BLACKLIST="abc.com")
+        self.assertTrue(validate_settings(load_settings(module, None)))
 
 
 if __name__ == "__main__":
