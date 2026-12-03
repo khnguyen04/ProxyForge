@@ -1,25 +1,34 @@
 """
 File: proxy_tool/proxy_list_page.py
-Ngày cập nhật: 2026-12-02
-Chức năng: Giao diện trang /danh-sach: nhập mật khẩu -> 2 tab:
+Ngày cập nhật: 2026-12-03
+Chức năng: Giao diện trang /danh-sach: nhập mật khẩu -> 3 tab:
   - "Danh sách proxy": danh sách + tình trạng sử dụng + cột Fallback IPv4; copy tất cả / copy dòng đã chọn;
     bật / tắt fallback IPv4 cho các dòng đã chọn.
+  - "Sức khỏe mạng": độ trễ (từ lượt kiểm tra 5 phút, so với khoảng trước đó, biểu đồ theo giờ) và tốc độ đường mạng
+    (đo khi bấm nút -> POST /danh-sach/do-toc-do, so với lần đo trước). 100 proxy dùng chung 1 đường mạng nên chỉ số chung.
   - "Blacklist fallback IPv4": bảng tên miền thêm dòng được; gõ abc.com thì cột bên cạnh tự hiện *.abc.com.
   Lưu (fallback hoặc blacklist) -> POST /danh-sach/cap-nhat -> máy chủ lưu vào state rồi chạy lại 3proxy (giữ IPv6).
   Trang không chứa dữ liệu hay mật khẩu; dữ liệu chỉ được tải (POST) sau khi máy chủ kiểm tra đúng mật khẩu.
   Mật khẩu giữ trong bộ nhớ trang để gửi kèm khi lưu; rời trang -> xóa danh sách + mật khẩu, mở lại phải nhập lại.
   Trang KHÔNG tự làm mới (giữ các dòng đang chọn).
 Các hàm / hằng chính:
-  - LIST_PATH, LIST_DATA_PATH, LIST_UPDATE_PATH: đường dẫn trang, lấy dữ liệu, cập nhật fallback / blacklist
+  - LIST_PATH, LIST_DATA_PATH, LIST_UPDATE_PATH, LIST_SPEED_PATH: đường dẫn trang, lấy dữ liệu,
+    cập nhật fallback / blacklist, đo tốc độ
   - render_list_html(page_style): dựng trang
-  - JavaScript: showLogin, applyData, renderList, updateSelection, copyLines, sendUpdate, setFallback,
-    cleanInput / isValidDomain (giống normalize_domain phía Python), addRow, refreshBlacklist, loadBlacklist
+  - JavaScript: showTab, showLogin, applyData, renderList, updateSelection, copyLines, sendUpdate, setFallback,
+    cleanInput / isValidDomain (giống normalize_domain phía Python), addRow, refreshBlacklist, loadBlacklist,
+    renderHealth, latencyVerdict / speedVerdict, renderHourChart, runSpeedTest
+  - Dữ liệu "health" trang cần (máy chủ trả kèm trong dữ liệu danh sách):
+      latency: {recent, before: {label, avg_ms, spread_ms, checks, failed} | null,
+                hours: [{label, avg_ms | null, spread_ms, checks, failed}] (cũ -> mới)}
+      speed:   {can_run, cost_mb, running, tests: [{at, at_text, down_mbps, up_mbps, port, error}] (mới -> cũ)}
 """
 from __future__ import annotations
 
 LIST_PATH = "/danh-sach"
 LIST_DATA_PATH = "/danh-sach/du-lieu"
 LIST_UPDATE_PATH = "/danh-sach/cap-nhat"
+LIST_SPEED_PATH = "/danh-sach/do-toc-do"
 
 # Chuỗi thô (r"") để giữ nguyên dấu \ trong JavaScript
 _PAGE = r"""<!DOCTYPE html>
@@ -30,7 +39,7 @@ _PAGE = r"""<!DOCTYPE html>
 <title>Danh sách proxy</title>
 <style>
 __PAGE_STYLE__
-  [hidden] { display: none !important; }
+  [hidden], .offTab { display: none !important; }
   td { vertical-align: middle; }
   .mono { font-family: Consolas, monospace; }
   .muted { color: #6b7280; }
@@ -60,6 +69,30 @@ __PAGE_STYLE__
   .pill.on { background: #dcfce7; color: #15803d; }
   .pill.off { background: #f3f4f6; color: #6b7280; }
   .note { max-width: 780px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; max-width: 920px; margin: 12px 0; }
+  .tile, .chartBox { box-sizing: border-box; }
+  .tile { background: #fff; border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; }
+  .tile h2, .chartBox h2 { font-size: 16px; margin: 0 0 4px; color: #374151; }
+  .big { font-size: 30px; font-weight: 700; color: #111827; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+  .compare { margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed #e5e7eb; }
+  .verdict { display: inline-block; margin-top: 6px; padding: 2px 10px; border-radius: 999px; font-size: 14px; font-weight: 600; }
+  .verdict.better { background: #dcfce7; color: #15803d; }
+  .verdict.worse { background: #fef3c7; color: #92400e; }
+  .verdict.same { background: #f3f4f6; color: #374151; }
+  .chartBox { max-width: 920px; background: #fff; border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+  .chart { position: relative; display: flex; align-items: flex-end; gap: 2px; height: 140px; margin-top: 18px;
+           border-bottom: 1px solid #9ca3af; }
+  .chart .grid { position: absolute; left: 0; right: 0; border-top: 1px dashed #e5e7eb; pointer-events: none; }
+  .chart .grid span { position: absolute; top: -16px; left: 0; font-size: 12px; color: #6b7280; }
+  .bar { position: relative; flex: 1; height: 100%; display: flex; align-items: flex-end; cursor: default; }
+  .bar i { display: block; width: 100%; min-height: 2px; background: #60a5fa; border-radius: 4px 4px 0 0; }
+  .bar:hover i, .bar:focus i { background: #1d4ed8; }
+  .bar.nodata i { background: transparent; border-bottom: 2px dotted #d1d5db; border-radius: 0; }
+  .axis { display: flex; gap: 2px; font-size: 12px; color: #6b7280; margin-top: 4px; }
+  .axis span { flex: 1; text-align: center; white-space: nowrap; overflow: visible; }
+  #chartTip { position: absolute; z-index: 2; pointer-events: none; background: #111827; color: #fff; font-size: 13px;
+              padding: 6px 10px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, -100%); }
+  .tableToggle { margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -80,6 +113,7 @@ __PAGE_STYLE__
 <section id="viewMain" hidden>
   <div class="tabs" role="tablist">
     <button id="tabList" type="button" role="tab" aria-selected="true" aria-controls="paneList">Danh sách proxy</button>
+    <button id="tabHealth" type="button" role="tab" aria-selected="false" aria-controls="paneHealth">Sức khỏe mạng</button>
     <button id="tabBlack" type="button" role="tab" aria-selected="false" aria-controls="paneBlack">Blacklist fallback IPv4</button>
   </div>
 
@@ -108,6 +142,58 @@ __PAGE_STYLE__
     </table>
   </section>
 
+  <section id="paneHealth" role="tabpanel" hidden>
+    <p class="note">Mọi proxy dùng <b>chung một đường mạng</b> (Wi-Fi / dây LAN → modem), nên các chỉ số này chung cho tất cả.
+      Muốn so sánh trước / sau khi đổi mạng (vd cắm dây LAN): bấm <b>Đo tốc độ</b> trước khi đổi, đổi xong đo lại;
+      độ trễ thì chờ khoảng 1 giờ để có số mới.</p>
+    <p id="healthEmpty" class="muted" hidden>Chưa có số liệu sức khỏe mạng.</p>
+    <div id="healthBody">
+      <div class="tiles">
+        <div class="tile">
+          <h2>Độ trễ qua proxy</h2>
+          <div class="muted">Tự đo trong lượt kiểm tra 5 phút, không tốn thêm mạng. Càng thấp càng tốt.</div>
+          <div id="latBig" class="big"></div>
+          <div id="latSub" class="muted"></div>
+          <div id="latCompare" class="compare"></div>
+        </div>
+        <div class="tile">
+          <h2>Tốc độ đường mạng</h2>
+          <div id="spdCost" class="muted"></div>
+          <div id="spdBig" class="big"></div>
+          <div id="spdSub" class="muted"></div>
+          <div id="spdCompare" class="compare"></div>
+          <div class="row" style="margin-top:10px">
+            <button id="speedRun" type="button">Đo tốc độ</button>
+            <span id="speedMessage" role="status"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="chartBox">
+        <h2>Độ trễ trung bình theo giờ (24 giờ qua)</h2>
+        <div class="muted">Rê chuột vào cột để xem chi tiết. Cột trống = giờ đó không có lượt kiểm tra.</div>
+        <div id="hourChart" class="chart" role="img"></div>
+        <div id="hourAxis" class="axis" aria-hidden="true"></div>
+        <details class="tableToggle">
+          <summary>Xem dạng bảng</summary>
+          <table id="hourTable">
+            <thead><tr><th>Giờ</th><th>Độ trễ TB</th><th>Dao động</th><th>Lượt kiểm tra</th><th>Lỗi</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </details>
+      </div>
+
+      <div class="chartBox">
+        <h2>Các lần đo tốc độ gần đây</h2>
+        <table id="speedTable">
+          <thead><tr><th>Lúc đo</th><th>Tải xuống</th><th>Tải lên</th><th>Qua proxy</th><th>Ghi chú</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p id="speedNone" class="muted">Chưa đo lần nào.</p>
+      </div>
+    </div>
+  </section>
+
   <section id="paneBlack" role="tabpanel" hidden>
     <p class="note">Tên miền trong bảng này <b>chỉ được đi bằng IPv6</b> (kể cả ở proxy đang bật fallback). Không có IPv6 thì proxy
       <b>chặn luôn</b>, không chuyển sang IPv4. Mỗi dòng áp dụng cho cả tên miền đó và mọi tên miền con.</p>
@@ -127,7 +213,7 @@ __PAGE_STYLE__
       Dán cả đường dẫn (vd <span class="mono">https://abc.com/trang</span>) cũng được, rời ô là tự rút gọn còn tên miền.
       Nhấn Enter ở dòng cuối để thêm dòng mới.</p>
   </section>
-  <p class="muted editOnly">Mỗi lần áp dụng, 3proxy chạy lại: <b>mọi proxy ngắt khoảng 2–3 giây</b>, IPv6 và danh sách proxy giữ nguyên.</p>
+  <p id="applyNote" class="muted editOnly">Mỗi lần áp dụng, 3proxy chạy lại: <b>mọi proxy ngắt khoảng 2–3 giây</b>, IPv6 và danh sách proxy giữ nguyên.</p>
 </section>
 
 <script>
@@ -145,15 +231,15 @@ let lastIndex = null;
 let saved = [];
 
 // ---------- tab ----------
+const TABS = { list: ["tabList", "paneList"], health: ["tabHealth", "paneHealth"], black: ["tabBlack", "paneBlack"] };
 function showTab(name) {
-  const isList = name === "list";
-  byId("tabList").setAttribute("aria-selected", String(isList));
-  byId("tabBlack").setAttribute("aria-selected", String(!isList));
-  byId("paneList").hidden = !isList;
-  byId("paneBlack").hidden = isList;
+  for (const [key, [tab, pane]] of Object.entries(TABS)) {
+    byId(tab).setAttribute("aria-selected", String(key === name));
+    byId(pane).hidden = key !== name;
+  }
+  byId("applyNote").classList.toggle("offTab", name === "health");
 }
-byId("tabList").addEventListener("click", () => showTab("list"));
-byId("tabBlack").addEventListener("click", () => showTab("black"));
+for (const key of Object.keys(TABS)) byId(TABS[key][0]).addEventListener("click", () => showTab(key));
 
 // ---------- đăng nhập / dữ liệu ----------
 function showLogin() {
@@ -162,6 +248,8 @@ function showLogin() {
   saved = [];
   listBody.replaceChildren();
   blBody.replaceChildren();
+  renderHealth(null);
+  byId("speedMessage").textContent = "";
   byId("manualText").value = "";
   byId("manualCopy").hidden = true;
   byId("password").value = "";
@@ -180,6 +268,7 @@ function applyData(data, keepEdits) {
   document.querySelectorAll(".editOnly").forEach((el) => { el.hidden = !canEdit; });
   items = data.items || [];
   renderList();
+  if ("health" in data) renderHealth(data.health);
   if (!(keepEdits && blacklistChanged())) loadBlacklist(data.blacklist || []);
   else saved = [...(data.blacklist || [])];
   refreshBlacklist();
@@ -375,6 +464,208 @@ byId("copySelected").addEventListener("click", () => copyLines(selectedIndexes()
 byId("fbOn").addEventListener("click", () => setFallback(true));
 byId("fbOff").addEventListener("click", () => setFallback(false));
 
+// ---------- sức khỏe mạng ----------
+const NUM = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 1 });
+const fmt = (value) => NUM.format(Number(value) || 0);
+let speedRunning = false;
+
+function verdictEl(kind, text) {
+  const el = document.createElement("span");
+  el.className = "verdict " + kind;
+  el.textContent = text;
+  return el;
+}
+
+// Độ trễ: thấp hơn = tốt hơn. Chênh dưới 10% coi như không đổi.
+function latencyVerdict(now, before) {
+  if (!(before > 0)) return null;
+  const change = (now - before) / before;
+  if (Math.abs(change) < 0.1) return verdictEl("same", "≈ Như trước");
+  const pct = Math.round(Math.abs(change) * 100);
+  return change < 0 ? verdictEl("better", `✅ Nhanh hơn ${pct}%`) : verdictEl("worse", `⚠️ Chậm hơn ${pct}%`);
+}
+
+// Tốc độ: cao hơn = tốt hơn. Gấp 2 lần trở lên thì nói "gấp N lần" cho dễ đọc.
+function speedVerdict(now, before) {
+  if (!(before > 0)) return null;
+  const ratio = now / before;
+  if (Math.abs(ratio - 1) < 0.1) return verdictEl("same", "≈ Như lần trước");
+  if (ratio >= 2) return verdictEl("better", `✅ Tải xuống nhanh gấp ${fmt(ratio)} lần`);
+  const pct = Math.round(Math.abs(ratio - 1) * 100);
+  return ratio > 1 ? verdictEl("better", `✅ Tải xuống nhanh hơn ${pct}%`) : verdictEl("worse", `⚠️ Tải xuống chậm hơn ${pct}%`);
+}
+
+function fillRows(body, rows) {
+  body.replaceChildren(...rows.map((values) => {
+    const row = document.createElement("tr");
+    row.append(...values.map((value) => {
+      const cell = document.createElement("td");
+      if (value instanceof Node) cell.append(value); else cell.textContent = value;
+      return cell;
+    }));
+    return row;
+  }));
+}
+
+function hourDetail(hour) {
+  if (hour.avg_ms == null) return `${hour.label}: không có lượt kiểm tra`;
+  const failed = hour.failed ? `, ${hour.failed} lỗi` : "";
+  return `${hour.label}: TB ${fmt(hour.avg_ms)} ms, dao động ±${fmt(hour.spread_ms)} ms (${hour.checks} lượt${failed})`;
+}
+
+function renderHourChart(hours) {
+  const chart = byId("hourChart");
+  const max = Math.max(1, ...hours.map((h) => h.avg_ms || 0));
+  const step = max > 400 ? 200 : max > 200 ? 100 : max > 80 ? 50 : 20;
+  const top = Math.ceil(max / step) * step;
+  const tip = document.createElement("div");
+  tip.id = "chartTip";
+  tip.hidden = true;
+  const grids = [];
+  for (let value = step; value <= top; value += step) {
+    const line = document.createElement("div");
+    line.className = "grid";
+    line.style.bottom = `${(value / top) * 100}%`;
+    const label = document.createElement("span");
+    label.textContent = `${value} ms`;
+    line.append(label);
+    grids.push(line);
+  }
+  const bars = hours.map((hour) => {
+    const bar = document.createElement("div");
+    bar.className = "bar" + (hour.avg_ms == null ? " nodata" : "");
+    bar.tabIndex = 0;
+    bar.setAttribute("aria-label", hourDetail(hour));
+    const fill = document.createElement("i");
+    fill.style.height = hour.avg_ms == null ? "0" : `${(hour.avg_ms / top) * 100}%`;
+    bar.append(fill);
+    const show = () => {
+      tip.textContent = hourDetail(hour);
+      tip.hidden = false;
+      const box = chart.getBoundingClientRect();
+      const barBox = bar.getBoundingClientRect();
+      const half = tip.offsetWidth / 2;
+      const left = Math.min(Math.max(barBox.left - box.left + barBox.width / 2, half), box.width - half);
+      tip.style.left = `${left}px`;
+      tip.style.top = `${barBox.bottom - box.top - fill.offsetHeight - 6}px`;
+    };
+    bar.addEventListener("mouseenter", show);
+    bar.addEventListener("focus", show);
+    bar.addEventListener("mouseleave", () => { tip.hidden = true; });
+    bar.addEventListener("blur", () => { tip.hidden = true; });
+    return bar;
+  });
+  chart.replaceChildren(...grids, ...bars, tip);
+  chart.setAttribute("aria-label", `Độ trễ trung bình theo giờ, cao nhất ${fmt(max)} ms`);
+  byId("hourAxis").replaceChildren(...hours.map((hour, i) => {
+    const label = document.createElement("span");
+    label.textContent = i % 3 === 0 || i === hours.length - 1 ? hour.label : "";
+    return label;
+  }));
+  fillRows(byId("hourTable").querySelector("tbody"), [...hours].reverse().map((h) => [
+    h.label,
+    h.avg_ms == null ? "–" : `${fmt(h.avg_ms)} ms`,
+    h.avg_ms == null ? "–" : `±${fmt(h.spread_ms)} ms`,
+    String(h.checks || 0),
+    String(h.failed || 0),
+  ]));
+}
+
+function renderLatency(latency) {
+  const recent = latency && latency.recent;
+  const before = latency && latency.before;
+  const hasAvg = Boolean(recent) && recent.avg_ms != null;
+  byId("latBig").textContent = hasAvg ? `${fmt(recent.avg_ms)} ms` : "–";
+  let sub = "Chưa có lượt kiểm tra nào.";
+  if (hasAvg) sub = `${recent.label}, dao động ±${fmt(recent.spread_ms)} ms` + (recent.failed ? ` · ${recent.failed}/${recent.checks} lượt lỗi` : "");
+  else if (recent) sub = `${recent.label}: cả ${recent.checks} lượt kiểm tra đều lỗi.`;
+  byId("latSub").textContent = sub;
+  byId("latSub").className = recent && !hasAvg ? "bad" : "muted";
+  const compare = byId("latCompare");
+  compare.replaceChildren();
+  if (hasAvg && before && before.avg_ms != null) {
+    const line = document.createElement("div");
+    line.textContent = `${before.label}: ${fmt(before.avg_ms)} ms (±${fmt(before.spread_ms)} ms)`;
+    compare.append(line, latencyVerdict(recent.avg_ms, before.avg_ms));
+  }
+  compare.hidden = !compare.childNodes.length;
+  renderHourChart((latency && latency.hours) || []);
+}
+
+function renderSpeed(speed) {
+  const tests = (speed && speed.tests) || [];
+  const done = tests.filter((t) => !t.error);
+  const [last, prev] = done;
+  byId("spdCost").textContent = `Chỉ đo khi bấm nút. Mỗi lần tải khoảng ${(speed && speed.cost_mb) || 25} MB qua 1 proxy, mất khoảng 20 giây.`;
+  byId("spdBig").textContent = last ? `↓ ${fmt(last.down_mbps)}  ↑ ${fmt(last.up_mbps)} Mbps` : "–";
+  byId("spdSub").textContent = last ? `Đo lúc ${last.at} (${last.at_text}), qua proxy ${last.port}` : "Chưa đo lần nào.";
+  const compare = byId("spdCompare");
+  compare.replaceChildren();
+  if (tests[0] && tests[0].error) {
+    const bad = document.createElement("div");
+    bad.className = "bad";
+    bad.textContent = `❌ Lần đo gần nhất (${tests[0].at}) lỗi: ${tests[0].error}`;
+    compare.append(bad);
+  }
+  if (last && prev) {
+    const line = document.createElement("div");
+    line.textContent = `Lần đo trước (${prev.at}): ↓ ${fmt(prev.down_mbps)}  ↑ ${fmt(prev.up_mbps)} Mbps`;
+    compare.append(line, speedVerdict(last.down_mbps, prev.down_mbps));
+  }
+  compare.hidden = !compare.childNodes.length;
+  const running = speedRunning || Boolean(speed && speed.running);
+  byId("speedRun").hidden = !(speed && speed.can_run);
+  byId("speedRun").disabled = running;
+  byId("speedRun").textContent = running ? "Đang đo..." : "Đo tốc độ";
+  fillRows(byId("speedTable").querySelector("tbody"), tests.map((t) => [
+    `${t.at} (${t.at_text})`,
+    t.error ? "–" : `${fmt(t.down_mbps)} Mbps`,
+    t.error ? "–" : `${fmt(t.up_mbps)} Mbps`,
+    t.port ? String(t.port) : "–",
+    t.error ? `Lỗi: ${t.error}` : "",
+  ]));
+  byId("speedTable").hidden = tests.length === 0;
+  byId("speedNone").hidden = tests.length > 0;
+}
+
+function renderHealth(health) {
+  byId("healthEmpty").hidden = Boolean(health);
+  byId("healthBody").hidden = !health;
+  renderLatency(health ? health.latency : null);
+  renderSpeed(health ? health.speed : null);
+}
+
+async function runSpeedTest() {
+  if (!confirm("Đo tốc độ đường mạng?\nSẽ tải khoảng 25 MB qua 1 proxy, mất khoảng 20 giây. Trong lúc đo, các proxy khác có thể chậm hơn một chút.")) return;
+  const message = byId("speedMessage");
+  speedRunning = true;
+  byId("speedRun").disabled = true;
+  byId("speedRun").textContent = "Đang đo...";
+  message.textContent = "Đang đo, chờ khoảng 20 giây...";
+  try {
+    const [response, data] = await postJson("__SPEED_PATH__", { password });
+    speedRunning = false;
+    if (response.ok) {
+      renderHealth(data.health);
+      message.textContent = "";
+    } else {
+      message.innerHTML = "";
+      const bad = document.createElement("span");
+      bad.className = "bad";
+      bad.textContent = "❌ " + data.error;
+      message.append(bad);
+      if (response.status === 401 || response.status === 429) setTimeout(showLogin, 3000);
+    }
+  } catch (error) {
+    message.textContent = "❌ Không gửi được. Kiểm tra kết nối tới laptop phát proxy rồi thử lại.";
+  } finally {
+    speedRunning = false;
+    byId("speedRun").disabled = false;
+    byId("speedRun").textContent = "Đo tốc độ";
+  }
+}
+byId("speedRun").addEventListener("click", runSpeedTest);
+
 // ---------- blacklist ----------
 // Giống normalize_domain() phía Python + thêm: bỏ http(s)://, đường dẫn, cổng
 function cleanInput(text) {
@@ -505,4 +796,5 @@ def render_list_html(page_style: str) -> str:
         _PAGE.replace("__PAGE_STYLE__", page_style)
         .replace("__DATA_PATH__", LIST_DATA_PATH)
         .replace("__UPDATE_PATH__", LIST_UPDATE_PATH)
+        .replace("__SPEED_PATH__", LIST_SPEED_PATH)
     )

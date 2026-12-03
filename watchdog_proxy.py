@@ -1,6 +1,6 @@
 """
 File: watchdog_proxy.py
-Ngày cập nhật: 2026-12-02
+Ngày cập nhật: 2026-12-03
 Chức năng: Watchdog tự kiểm tra / tự sửa proxy + trang trạng thái trong LAN (xem WATCHDOG.md).
   Chạy liên tục bằng tài khoản SYSTEM (Task Scheduler, cài bằng install_watchdog.py):
   - Mỗi WATCHDOG_INTERVAL giây (mặc định 5 phút; chờ mạng / đang setup thì 1 phút): quan sát -> quyết định
@@ -8,7 +8,9 @@ Chức năng: Watchdog tự kiểm tra / tự sửa proxy + trang trạng thái 
   - Trang trạng thái http://<IP LAN>:WATCHDOG_PORT (mặc định 9999), chỉ cho dải LAN, không hiện user / pass;
     /log = các dòng cuối của logs\\watchdog.log;
     /danh-sach = danh sách proxy có user / pass + tình trạng sử dụng (phải nhập PROXY_LIST_PASS trong .env),
-    bật / tắt fallback IPv4 theo từng proxy + sửa blacklist (lưu xong chạy lại 3proxy, giữ IPv6; make_list_service).
+    bật / tắt fallback IPv4 theo từng proxy + sửa blacklist (lưu xong chạy lại 3proxy, giữ IPv6; make_list_service);
+    tab "Sức khỏe mạng": độ trễ lấy từ mỗi lượt kiểm tra (Watchdog._record_health -> state\\network_health.json),
+    tốc độ đường mạng đo khi bấm nút trên trang.
   - Mở cổng trang thất bại = đã có watchdog khác chạy -> thoát (không chạy 2 bản).
   - Log: logs\\watchdog.log (xoay vòng). Trạng thái + lịch sử: state\\watchdog_status.json.
 Các hàm / class chính:
@@ -36,6 +38,7 @@ from pathlib import Path
 import apply_config
 import setup_proxy
 from proxy_tool import checker, control, paths, process_tools, proxy_config, windows_net
+from proxy_tool.net_health import NetworkHealth
 from proxy_tool import state as state_store
 from proxy_tool.proxy_list import ProxyListService
 from proxy_tool.settings import DEFAULT_WATCHDOG_INTERVAL, DEFAULT_WATCHDOG_PORT, load_settings, validate_settings
@@ -154,7 +157,7 @@ def _ipv4_addresses(records: list[dict]) -> list[str]:
 
 class Watchdog:
     def __init__(self, logger: logging.Logger, store: StatusStore, net=windows_net, proc=process_tools, chk=checker,
-                 sleep=time.sleep, clock=time.time, settings_loader=None, setup_runner=None):
+                 sleep=time.sleep, clock=time.time, settings_loader=None, setup_runner=None, health=None):
         self.logger = logger
         self.store = store
         self.net = net
@@ -165,6 +168,7 @@ class Watchdog:
         self.memory = Memory()
         self.settings_loader = settings_loader or self._load_settings
         self.setup_runner = setup_runner or self._run_setup
+        self.health = health  # NetworkHealth: ghi độ trễ từng lượt kiểm tra (None = không ghi)
         self._last_status = None
 
     # ---------- đọc cấu hình / quan sát ----------
@@ -226,6 +230,7 @@ class Watchdog:
             if network_ok:
                 user, password = self.credentials(state, settings)
                 results = self.chk.check_all(state, user, password)
+                self._record_health(results)
             decision = decide_checks(network_ok, results or [], self.memory, self.clock())
             from_checks = True
 
@@ -259,6 +264,14 @@ class Watchdog:
             self.logger.info("%s: %s", decision.status, decision.reason)
         self._last_status = (decision.status, decision.reason)
         return decision.status
+
+    def _record_health(self, results) -> None:
+        if self.health is None or not results:
+            return
+        try:
+            self.health.record_checks(results)
+        except Exception:  # noqa: BLE001 - số liệu sức khỏe mạng lỗi không được làm dừng watchdog
+            self.logger.exception("Không ghi được số liệu sức khỏe mạng")
 
     # ---------- sửa ----------
     def _repair(self, decision: Decision, settings, state: dict | None) -> str:
@@ -334,6 +347,7 @@ class Watchdog:
         state = state_store.load_state(paths.STATE_FILE) or {}
         alive = bool(state.get("process_pid")) and self.proc.is_3proxy_running(state["process_pid"])
         results = self.chk.check_all(state, *self.credentials(state, settings)) if alive and state.get("entries") else []
+        self._record_health(results)
         summary = summarize_results(results)
         fields = {
             "ports": build_port_rows(results), "last_check_at": now_text(), "lan_ip": state.get("lan_ip"),
@@ -401,14 +415,15 @@ def run_once() -> int:
         print("[LỖI] Cần chạy bằng quyền Administrator.")
         return 1
     store = StatusStore(paths.WATCHDOG_STATUS_FILE)
-    status = Watchdog(logger, store).run_cycle_locked()
+    status = Watchdog(logger, store, health=NetworkHealth(paths.HEALTH_FILE)).run_cycle_locked()
     snapshot = store.snapshot()
     print(f"\nTình trạng: {status} - {snapshot.get('message')}")
     return 0 if status in (Status.OK, Status.STOPPED) else 1
 
 
-def make_list_service(logger: logging.Logger, store: StatusStore) -> ProxyListService:
-    """Trang /danh-sach: xem danh sách + sửa fallback IPv4 theo cổng / blacklist (lưu xong chạy lại 3proxy, giữ IPv6)."""
+def make_list_service(logger: logging.Logger, store: StatusStore, health: NetworkHealth | None = None) -> ProxyListService:
+    """Trang /danh-sach: xem danh sách + sửa fallback IPv4 theo cổng / blacklist (lưu xong chạy lại 3proxy, giữ IPv6)
+    + tab sức khỏe mạng (health)."""
     def notify(level: str, text: str) -> None:
         store.add_event(level, text)
         (logger.error if level == "error" else logger.info)(text)
@@ -416,7 +431,7 @@ def make_list_service(logger: logging.Logger, store: StatusStore) -> ProxyListSe
     def applier(settings, choice) -> int:
         return apply_config.apply_to_running(settings, choice, log=lambda message: logger.info("[trang] %s", message))
 
-    return ProxyListService(get_settings=Watchdog._load_settings, applier=applier, notify=notify)
+    return ProxyListService(get_settings=Watchdog._load_settings, applier=applier, notify=notify, health=health)
 
 
 def run_service() -> int:
@@ -424,10 +439,12 @@ def run_service() -> int:
     port = _safe_settings_value("watchdog_port", DEFAULT_WATCHDOG_PORT)
     interval = _safe_settings_value("watchdog_interval", DEFAULT_WATCHDOG_INTERVAL)
     store = StatusStore(paths.WATCHDOG_STATUS_FILE)
-    list_service = make_list_service(logger, store)
+    health = NetworkHealth(paths.HEALTH_FILE)
+    list_service = make_list_service(logger, store, health)
     try:
         server = make_server("0.0.0.0", port, store.snapshot, store.subnet,
-                             lambda: read_log_tail(paths.WATCHDOG_LOG_FILE), list_service.handle, list_service.update)
+                             lambda: read_log_tail(paths.WATCHDOG_LOG_FILE), list_service.handle, list_service.update,
+                             list_service.speed_test)
     except OSError as exc:
         logger.warning("Không mở được cổng %s (%s) - có thể đã có watchdog khác đang chạy. Thoát.", port, exc)
         return 0
@@ -440,7 +457,7 @@ def run_service() -> int:
     store.add_event("info", f"Watchdog khởi động{boot}. Trang trạng thái cổng {port}.")
     logger.info("Watchdog khởi động%s, cổng trang %s, chu kỳ %s giây.", boot, port, interval)
 
-    watchdog = Watchdog(logger, store)
+    watchdog = Watchdog(logger, store, health=health)
     while True:
         status = watchdog.run_cycle_locked()
         time.sleep(SHORT_DELAY if status in QUICK_STATUSES else interval)

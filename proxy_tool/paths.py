@@ -1,8 +1,8 @@
 """
 File: proxy_tool/paths.py
-Ngày cập nhật: 2026-12-02
+Ngày cập nhật: 2026-12-03
 Chức năng: Khai báo đường dẫn dùng chung, tên nhóm luật tường lửa và tên task watchdog.
-Các hằng chính: ROOT, ENV_FILE, STATE_DIR, STATE_FILE, FALLBACK_FILE, DESIRED_FILE, WATCHDOG_STATUS_FILE, OPS_LOCK_FILE,
+Các hằng chính: ROOT, ENV_FILE, STATE_DIR, STATE_FILE, FALLBACK_FILE, HEALTH_FILE, DESIRED_FILE, WATCHDOG_STATUS_FILE, OPS_LOCK_FILE,
   OUTPUT_DIR, CFG_FILE, LOG_DIR, WATCHDOG_LOG_FILE, FIREWALL_GROUP, WATCHDOG_FIREWALL_GROUP, WATCHDOG_TASK_NAME,
   list_file()
 """
@@ -14,6 +14,8 @@ STATE_DIR = ROOT / "state"
 STATE_FILE = STATE_DIR / "proxy_state.json"
 # Fallback IPv4 theo từng cổng + blacklist (trang /danh-sach ghi). Không bị xóa khi cleanup / setup lại
 FALLBACK_FILE = STATE_DIR / "ipv4_fallback.json"
+# Sức khỏe mạng: độ trễ từng lượt kiểm tra + các lần đo tốc độ (trang /danh-sach). Không bị xóa khi cleanup / setup lại
+HEALTH_FILE = STATE_DIR / "network_health.json"
 # Ý định chạy / tắt proxy (watchdog chỉ tự dựng lại khi = "running")
 DESIRED_FILE = STATE_DIR / "watchdog_desired.json"
 # Trạng thái + lịch sử do watchdog ghi (trang trạng thái đọc lại sau khi khởi động lại)

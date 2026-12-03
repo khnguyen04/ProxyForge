@@ -1,6 +1,6 @@
 """
 File: proxy_tool/status_page.py
-Ngày cập nhật: 2026-12-02
+Ngày cập nhật: 2026-12-03
 Chức năng: Trang trạng thái của watchdog trong LAN (http://<IP LAN>:9999). Chỉ đọc, trừ fallback IPv4 / blacklist
   sửa qua POST "/danh-sach/cap-nhat" (phải kèm PROXY_LIST_PASS).
   Không hiện user / pass, trừ trang "/danh-sach" (phải nhập đúng PROXY_LIST_PASS trong .env).
@@ -12,6 +12,7 @@ Chức năng: Trang trạng thái của watchdog trong LAN (http://<IP LAN>:9999
   trang chính hiện "Việc cần làm" theo tình trạng hiện tại.
   "/danh-sach" = danh sách proxy (proxy_tool/proxy_list_page.py), dữ liệu lấy bằng POST "/danh-sach/du-lieu"
   kèm mật khẩu (proxy_tool/proxy_list.py). Mật khẩu nằm trong nội dung POST, không nằm trên đường dẫn.
+  POST "/danh-sach/do-toc-do" (kèm mật khẩu) = đo tốc độ đường mạng cho tab "Sức khỏe mạng" (proxy_tool/net_health.py).
 Các hàm chính:
   - STATUS_LABELS: nhãn tiếng Việt + màu cho từng tình trạng
   - render_html(status, now): dựng trang HTML từ dict trạng thái (thuần, test được)
@@ -20,7 +21,8 @@ Các hàm chính:
   - is_client_allowed(client_ip, subnet): máy gọi có được xem trang không
   - parse_json_object(body): nội dung POST dạng đối tượng JSON (None = sai định dạng)
   - parse_password(body): lấy mật khẩu từ nội dung POST (None = sai định dạng)
-  - make_server(host, port, get_status, get_subnet, get_log_lines, get_proxy_list, update_proxy_list): tạo HTTP server (chưa chạy)
+  - make_server(host, port, get_status, get_subnet, get_log_lines, get_proxy_list, update_proxy_list, run_speed_test):
+    tạo HTTP server (chưa chạy)
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .operator_guide import operator_hint, render_guide_html
-from .proxy_list_page import LIST_DATA_PATH, LIST_PATH, LIST_UPDATE_PATH, render_list_html
+from .proxy_list_page import LIST_DATA_PATH, LIST_PATH, LIST_SPEED_PATH, LIST_UPDATE_PATH, render_list_html
 from .proxy_usage import relative_text
 
 # CSS chung cho trang phụ (/huong-dan, /danh-sach)
@@ -260,11 +262,12 @@ def parse_password(body: bytes) -> str | None:
 
 
 def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None, get_proxy_list=None,
-                update_proxy_list=None) -> ThreadingHTTPServer:
+                update_proxy_list=None, run_speed_test=None) -> ThreadingHTTPServer:
     """get_status() -> dict trạng thái; get_subnet() -> dải LAN được xem trang ("" = mọi dải riêng);
     get_log_lines() -> các dòng log cho trang /log (None = không có trang /log);
     get_proxy_list(ip máy gọi, mật khẩu) -> (mã HTTP, dict) cho trang /danh-sach (None = không có trang này);
-    update_proxy_list(ip máy gọi, dict yêu cầu) -> (mã HTTP, dict): lưu fallback / blacklist (None = không cho sửa)."""
+    update_proxy_list(ip máy gọi, dict yêu cầu) -> (mã HTTP, dict): lưu fallback / blacklist (None = không cho sửa).
+    run_speed_test(ip máy gọi, dict yêu cầu) -> (mã HTTP, dict): đo tốc độ đường mạng (None = không có)."""
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "proxy-watchdog"
@@ -308,6 +311,8 @@ def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None
                 limit = MAX_POST_BYTES
             elif self.path == LIST_UPDATE_PATH and update_proxy_list is not None:
                 limit = MAX_UPDATE_BYTES
+            elif self.path == LIST_SPEED_PATH and run_speed_test is not None:
+                limit = MAX_POST_BYTES
             else:
                 self._send_json(404, {"error": "Không có trang này."})
                 return
@@ -330,6 +335,13 @@ def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None
                     self._send_json(400, {"error": "Yêu cầu không hợp lệ."})
                     return
                 self._send_json(*update_proxy_list(self.client_address[0], data))
+                return
+            if self.path == LIST_SPEED_PATH:
+                data = parse_json_object(body)
+                if data is None:
+                    self._send_json(400, {"error": "Yêu cầu không hợp lệ."})
+                    return
+                self._send_json(*run_speed_test(self.client_address[0], data))
                 return
             password = parse_password(body)
             if password is None:

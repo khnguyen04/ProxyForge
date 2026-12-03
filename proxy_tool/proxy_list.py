@@ -1,6 +1,6 @@
 """
 File: proxy_tool/proxy_list.py
-Ngày cập nhật: 2026-12-02
+Ngày cập nhật: 2026-12-03
 Chức năng: Dữ liệu cho trang danh sách proxy (/danh-sach): kiểm tra mật khẩu PROXY_LIST_PASS (.env) ở phía máy chủ,
   giới hạn số lần nhập sai, đọc danh sách proxy kèm tình trạng sử dụng.
   - Danh sách lấy từ output\\danh_sach_launcher_*.txt (setup ghi cùng lúc với 3proxy.cfg -> luôn khớp user / pass đang chạy).
@@ -9,6 +9,8 @@ Chức năng: Dữ liệu cho trang danh sách proxy (/danh-sach): kiểm tra m�
   - Fallback IPv4 theo từng cổng + blacklist (proxy_tool/fallback.py): trả kèm danh sách; ProxyListService.update()
     lưu thay đổi vào state, giữ khóa thao tác (không chồng với watchdog / setup) rồi gọi applier để chạy lại 3proxy.
     Áp dụng lỗi -> trả lại file lựa chọn cũ. Proxy đang tắt -> chỉ lưu, setup lần sau tự dùng.
+  - Sức khỏe mạng (proxy_tool/net_health.py): dữ liệu trả kèm "health"; ProxyListService.speed_test() đo tốc độ khi bấm nút
+    (phải đúng mật khẩu, đo qua proxy trong danh sách, dùng user / pass của chính dòng đó).
 Các hàm / class chính:
   - LoginGuard: nhập sai MAX_FAILURES lần -> khóa máy đó LOCK_SECONDS giây; check(client_ip, password, expected)
   - read_proxy_lines(state): [(loại, cổng, dòng ip:port[:user:pass])]
@@ -17,6 +19,8 @@ Các hàm / class chính:
   - describe_change(old, new): mô tả ngắn thay đổi (hiện trên trang, ghi lịch sử)
   - ProxyListService.handle(client_ip, password): (mã HTTP, dữ liệu trả về)
   - ProxyListService.update(client_ip, data): lưu + áp dụng fallback / blacklist -> (mã HTTP, dữ liệu trả về)
+  - split_line(line): (IP, user, pass) của 1 dòng ip:port[:user:pass]
+  - ProxyListService.speed_test(client_ip, data): đo tốc độ đường mạng -> (mã HTTP, {"health", "message"})
 """
 from __future__ import annotations
 
@@ -81,6 +85,14 @@ def read_proxy_lines(state: dict | None) -> list[tuple[str, int, str]]:
     return result
 
 
+def split_line(line: str) -> tuple[str, str, str]:
+    """(IP, user, pass) của dòng ip:port[:user:pass]. Mật khẩu có dấu ":" vẫn giữ nguyên."""
+    parts = line.split(":", 3)
+    if len(parts) == 4:
+        return parts[0], parts[2], parts[3]
+    return parts[0], "", ""
+
+
 def build_items(lines, connected: set[int] | None, last_used: dict[int, datetime], history_ok: bool,
                 now: datetime, choice: fallback_store.FallbackChoice | None = None) -> list[dict]:
     """usage: using | idle (có last_used) | none | no_history (không đọc được log) | unknown (không đọc được kết nối).
@@ -130,9 +142,10 @@ def describe_change(old: fallback_store.FallbackChoice, new: fallback_store.Fall
 class ProxyListService:
     def __init__(self, net=windows_net, log_reader: UsageLogReader | None = None, guard: LoginGuard | None = None,
                  get_password=None, get_state=None, now=lambda: datetime.now(timezone.utc),
-                 get_settings=None, applier=None, lock_factory=None, notify=None, choice_file=None):
+                 get_settings=None, applier=None, lock_factory=None, notify=None, choice_file=None, health=None):
         """applier(settings, choice) -> PID: dựng lại cfg + chạy lại 3proxy (apply_config.apply_to_running), lỗi thì raise.
-        None = trang không cho sửa fallback. notify(level, text): ghi lịch sử / log của watchdog."""
+        None = trang không cho sửa fallback. notify(level, text): ghi lịch sử / log của watchdog.
+        health: net_health.NetworkHealth (None = trang không có số liệu sức khỏe mạng)."""
         self.net = net
         self.log_reader = log_reader or UsageLogReader(paths.LOG_DIR)
         self.guard = guard or LoginGuard()
@@ -144,6 +157,7 @@ class ProxyListService:
         self.lock_factory = lock_factory or (lambda: control.OperationLock(paths.OPS_LOCK_FILE, timeout=UPDATE_LOCK_TIMEOUT))
         self.notify = notify or (lambda level, text: None)
         self.choice_file = Path(choice_file) if choice_file else paths.FALLBACK_FILE
+        self.health = health
 
     def _check_password(self, client_ip: str, password: str) -> tuple[int, dict] | None:
         """None = đúng mật khẩu; ngược lại (mã HTTP, lỗi)."""
@@ -169,7 +183,10 @@ class ProxyListService:
 
     def page_data(self, message: str = "") -> dict:
         choice = self._load_choice()
-        data = {"items": self.collect_items(choice), "blacklist": list(choice.blacklist), "can_edit": self.applier is not None}
+        items = self.collect_items(choice)
+        data = {"items": items, "blacklist": list(choice.blacklist), "can_edit": self.applier is not None}
+        if self.health is not None:
+            data["health"] = self.health.page_data(can_run=bool(items))
         if message:
             data["message"] = message
         return data
@@ -233,6 +250,29 @@ class ProxyListService:
             return 500, {"error": f"Chưa áp dụng được, vẫn giữ cấu hình cũ. Chi tiết: {exc}"}
         self.notify("repair", f"Trang danh sách: đã áp dụng {summary}, chạy lại 3proxy (PID {pid}), IPv6 giữ nguyên.")
         return 200, self.page_data(f"Đã áp dụng {summary}. 3proxy đã chạy lại, IPv6 giữ nguyên.")
+
+    def speed_test(self, client_ip: str, data) -> tuple[int, dict]:
+        """Đo tốc độ đường mạng qua 1 proxy đang chạy (mất khoảng 20-40 giây). Chỉ nhận {"password": "..."}."""
+        if not isinstance(data, dict) or set(data) != {"password"} or not isinstance(data["password"], str):
+            return 400, {"error": "Yêu cầu không hợp lệ."}
+        denied = self._check_password(client_ip, data["password"])
+        if denied:
+            return denied
+        if self.health is None:
+            return 403, {"error": "Máy này không đo tốc độ qua trang."}
+        try:
+            lines = read_proxy_lines(self.get_state())
+        except (OSError, ValueError):
+            lines = []
+        if not lines:
+            return 409, {"error": "Proxy đang tắt, chưa đo được."}
+        host, user, password = split_line(lines[0][2])
+        endpoints = [(kind, port) for kind, port, _ in lines]
+        done, message = self.health.run_speed(endpoints, host, user, password)
+        if not done:
+            return 409, {"error": message}
+        self.notify("info", f"Trang danh sách: đo tốc độ đường mạng. {message}")
+        return 200, {"health": self.health.page_data(can_run=True), "message": message}
 
     def collect_items(self, choice: fallback_store.FallbackChoice | None = None) -> list[dict]:
         state = self.get_state()

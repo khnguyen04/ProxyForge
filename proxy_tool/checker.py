@@ -1,6 +1,6 @@
 """
 File: proxy_tool/checker.py
-Ngày cập nhật: 2026-11-25
+Ngày cập nhật: 2026-12-03
 Chức năng: Kiểm tra từng proxy HTTP / SOCKS5 có ra Internet bằng đúng IPv6 đã gán hay không.
   TCP: gửi request HTTP (không TLS, tránh lỗi chứng chỉ) tới dịch vụ trả về IP người gọi (api64.ipify.org).
   UDP (SOCKS5): UDP ASSOCIATE rồi gửi STUN Binding Request tới máy chủ STUN IPv6 -> nhận lại IP đi ra.
@@ -9,7 +9,7 @@ Các hàm / class chính:
   - build_jobs(state): danh sách (loại, cổng, IPv6 mong đợi) cần kiểm tra theo file trạng thái
   - check_all(state, user, password, retries): kiểm tra song song mọi cổng, cổng lỗi được thử lại
   - has_direct_ipv6(targets): máy tự ra Internet IPv6 được không (không qua proxy) - phân biệt mạng chết / proxy chết
-  - CheckResult: kết quả kiểm tra 1 cổng
+  - CheckResult: kết quả kiểm tra 1 cổng (elapsed_ms = thời gian phản hồi của lượt kiểm tra, cho trang Sức khỏe mạng)
   - parse_http_response(raw): tách mã trạng thái + nội dung
   - socks5_handshake(sock, host, port, user, password): SOCKS5 CONNECT
   - socks5_udp_associate(sock, user, password): SOCKS5 UDP ASSOCIATE
@@ -25,6 +25,7 @@ import ipaddress
 import os
 import socket
 import struct
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -53,6 +54,7 @@ class CheckResult:
     expected_ip: str
     actual_ip: str = ""
     error: str = ""
+    elapsed_ms: float | None = None  # thời gian từ lúc mở kết nối tới proxy đến khi nhận đủ phản hồi
 
     @property
     def ok(self) -> bool:
@@ -287,10 +289,11 @@ def fetch_ip_via_socks5(
 def check_proxy(
     kind: str, proxy_host: str, port: int, expected_ip: str, user: str = "", password: str = "",
     target_host: str = TARGET_HOST, target_port: int = TARGET_PORT, timeout: float = 15.0,
-    udp_options: dict | None = None,
+    udp_options: dict | None = None, clock=time.monotonic,
 ) -> CheckResult:
     """kind: "http" | "socks5" (TCP) | "socks5-udp" (UDP qua STUN)."""
     result = CheckResult(kind=kind, port=port, expected_ip=expected_ip)
+    started = clock()
     try:
         if kind == "socks5-udp":
             result.actual_ip = fetch_ip_via_socks5_udp(proxy_host, port, user, password, **(udp_options or {}))
@@ -305,6 +308,7 @@ def check_proxy(
         result.error = "Hết thời gian chờ."
     except OSError as exc:
         result.error = f"Lỗi kết nối: {exc.strerror or exc}"
+    result.elapsed_ms = round((clock() - started) * 1000, 1)
     return result
 
 

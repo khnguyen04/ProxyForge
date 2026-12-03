@@ -1,8 +1,8 @@
 """
 File: tests/test_watchdog.py
-Ngày cập nhật: 2026-11-25
+Ngày cập nhật: 2026-12-03
 Chức năng: Test watchdog_proxy.py (một lượt kiểm tra / sửa, xác nhận "Đã ổn", lỗi khi sửa, tắt chủ động)
-  và các hàm phụ của install_watchdog.py. Dùng mạng / tiến trình / kiểm tra cổng GIẢ và thư mục tạm,
+  ghi độ trễ cho tab "Sức khỏe mạng" và các hàm phụ của install_watchdog.py. Dùng mạng / tiến trình / kiểm tra cổng GIẢ và thư mục tạm,
   không đụng hệ thống.
 """
 import logging
@@ -133,12 +133,21 @@ class WatchdogCycleTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def make(self, net=None, proc=None, chk=None, setup_runner=None):
+    def make(self, net=None, proc=None, chk=None, setup_runner=None, health=None):
         self.store = watchdog_proxy.StatusStore(None)
         return watchdog_proxy.Watchdog(
             self.logger, self.store, net=net or FakeNet(), proc=proc or FakeProc(), chk=chk or FakeChecker(),
-            sleep=lambda _s: None, settings_loader=lambda: SETTINGS, setup_runner=setup_runner,
+            sleep=lambda _s: None, settings_loader=lambda: SETTINGS, setup_runner=setup_runner, health=health,
         )
+
+    def test_check_results_recorded_for_health(self):
+        health = mock.Mock()
+        self.assertEqual(self.make(health=health).run_cycle_locked(), "ok")
+        recorded = health.record_checks.call_args.args[0]
+        self.assertEqual([r.kind for r in recorded], ["socks5", "socks5-udp"])
+        broken = mock.Mock()
+        broken.record_checks.side_effect = ValueError("hỏng")
+        self.assertEqual(self.make(health=broken).run_cycle_locked(), "ok")  # lỗi số liệu không làm hỏng lượt kiểm tra
 
     def test_healthy_does_nothing(self):
         proc = FakeProc()
