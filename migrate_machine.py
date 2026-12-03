@@ -8,12 +8,14 @@ Chức năng: Chuyển proxy sang máy khác cùng modem mà GIỮ NGUYÊN IPv6 
       Kèm manifest.json (mã băm từng file) và khoi_phuc.py (bản sao file này).
   - Máy mới: giải nén thư mục gói CẠNH thư mục clone từ GitHub rồi chạy 1 lệnh: python <thư mục gói>\\khoi_phuc.py
       -> tự tìm thư mục clone, kiểm tra mã băm, chép file vào đúng chỗ (file khác đang có -> đổi tên ...truoc-chuyen-may),
-      đặt git skip-worktree cho config.py, kiểm tra CARD_MANG có trên máy, in các lệnh còn lại (venv, test, setup, watchdog).
+      đặt git skip-worktree cho config.py, kiểm tra CARD_MANG có trên máy, TỰ TẠO .venv (nếu chưa có, cần Python 3.12)
+      và CHẠY TEST của dự án; test lỗi -> dừng, báo không chạy setup. In các lệnh còn lại (setup, check, watchdog).
   - KHÔNG chép state\\proxy_state.json (trạng thái máy cũ: PID, tường lửa) và log, số liệu sức khỏe mạng của máy cũ.
   Gói có mật khẩu (.env, config) -> không gửi lên chat / mạng, xóa sau khi chuyển xong.
 Các hàm chính:
   - pack(root, out_dir, clock): đóng gói, trả về (thư mục gói, file zip)
-  - restore(package_dir, target, run_git, list_adapters, log): chép vào thư mục clone, trả về mã thoát
+  - restore(package_dir, target, run_git, list_adapters, log, clock, make_venv, run_tests): chép vào thư mục clone,
+    tạo venv + chạy test, trả về mã thoát (1 = test lỗi)
   - find_target(package_dir): tìm thư mục clone cạnh thư mục gói (giải nén kiểu Windows có thể lồng thêm 1 cấp)
   - main(argv, script_path): "pack" | "restore [--dich <thư mục clone>]"; bản khoi_phuc.py chạy không tham số = restore
 Cách chạy:
@@ -203,11 +205,60 @@ def _read_config(path: Path) -> dict:
     return {key: values.get(key) for key in ("CARD_MANG", "IP_LAN_LAPTOP", "SO_LUONG_PROXY", "MODE")}
 
 
+def _venv_python(target: Path) -> Path:
+    folder = "Scripts" if sys.platform == "win32" else "bin"
+    name = "python.exe" if sys.platform == "win32" else "python"
+    return target / ".venv" / folder / name
+
+
+def _make_venv(target: Path) -> tuple[bool, str]:
+    try:
+        done = subprocess.run([sys.executable, "-m", "venv", str(target / ".venv")], capture_output=True,
+                              timeout=300, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    return done.returncode == 0, (done.stdout + done.stderr).strip()
+
+
+def _run_tests(target: Path) -> tuple[bool, str]:
+    """Chạy unittest của dự án bằng Python trong venv. Trả về (đạt?, dòng tóm tắt "Ran N tests ... OK / FAILED")."""
+    command = [str(_venv_python(target)), "-X", "utf8", "-m", "unittest", "discover", "-s", "tests", "-t", "."]
+    try:
+        done = subprocess.run(command, cwd=str(target), capture_output=True, timeout=600,
+                              encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"không chạy được test: {exc}"
+    lines = [line.strip() for line in (done.stdout + done.stderr).splitlines() if line.strip()]
+    ran = next((line for line in reversed(lines) if line.startswith("Ran ")), "")
+    result = lines[-1] if lines else "(không có kết quả)"
+    return done.returncode == 0, f"{ran} - {result}" if ran else result
+
+
+def _prepare_venv(target: Path, make_venv, log) -> bool:
+    """Có .venv thì dùng luôn; chưa có thì tạo bằng Python đang chạy script này. True = venv dùng được."""
+    if _venv_python(target).is_file():
+        log("[OK] Đã có .venv.")
+        return True
+    if sys.version_info < (3, 12):
+        log(f"[!] Python đang chạy là {sys.version.split()[0]}, dự án cần Python 3.12 -> chưa tạo .venv. "
+            "Cài Python 3.12 rồi chạy lại khoi_phuc.py.")
+        return False
+    log(f"[*] Tạo .venv bằng Python {sys.version.split()[0]} (không cần cài thư viện ngoài)...")
+    ok, text = make_venv(target)
+    if not ok:
+        log(f"[!] Tạo .venv lỗi: {text[-300:]}")
+        return False
+    log("[OK] Đã tạo .venv.")
+    return True
+
+
 def restore(package_dir: Path, target: Path | None = None, run_git=None, list_adapters=None,
-            log=None, clock=datetime.now) -> int:
+            log=None, clock=datetime.now, make_venv=None, run_tests=None) -> int:
     log = log or print
     run_git = run_git or _run_git
     list_adapters = list_adapters or _list_adapters
+    make_venv = make_venv or _make_venv
+    run_tests = run_tests or _run_tests
     package_dir = Path(package_dir).resolve()
     manifest_path = package_dir / MANIFEST
     if not manifest_path.is_file():
@@ -265,13 +316,25 @@ def restore(package_dir: Path, target: Path | None = None, run_git=None, list_ad
         log(f"[*] IP_LAN_LAPTOP = {config['IP_LAN_LAPTOP']}: máy này phải nhận đúng IP đó (sửa bản ghi IP cố định trên modem "
             "sang MAC máy này) thì setup mới chạy.")
 
+    venv_ok = _prepare_venv(target, make_venv, log)
+    tests_ok = None
+    if venv_ok:
+        log("[*] Chạy test của dự án (khoảng 10–20 giây, không đụng mạng / hệ thống)...")
+        tests_ok, summary = run_tests(target)
+        log(f"{'[OK]' if tests_ok else '[LỖI]'} Test: {summary}")
+
     python = r".venv\Scripts\python -X utf8"
     log("")
+    if tests_ok is False:
+        log("[!] Test LỖI -> KHÔNG chạy setup. Gửi kết quả cho người hỗ trợ. Chạy lại test để xem chi tiết:")
+        log(f"  cd /d {target}" if sys.platform == "win32" else f"  cd {target}")
+        log(f"  {python} -m unittest discover -s tests -t .")
+        return 1
     log("[OK] Đã đặt file xong. Các bước còn lại (cmd / PowerShell quyền Administrator):")
     log(f"  cd /d {target}" if sys.platform == "win32" else f"  cd {target}")
-    if not (target / ".venv").is_dir():
+    if not venv_ok:
         log("  python -m venv .venv")
-    log(f"  {python} -m unittest discover -s tests -t .")
+        log(f"  {python} -m unittest discover -s tests -t .")
     total = config.get("SO_LUONG_PROXY") or "..."
     log(f"  {python} setup_proxy.py          (phải báo: Giữ nguyên {manifest.get('ipv6_count')}/{total} IPv6)")
     log(f"  {python} check_proxy.py")

@@ -3,7 +3,8 @@ File: tests/test_migrate_machine.py
 Ngày cập nhật: 2026-12-03
 Chức năng: Test chuyển máy (migrate_machine.py): đóng gói ở máy cũ (làm mới bản lưu IPv6 từ proxy đang chạy, đủ file, zip,
   không lấy proxy_state.json), giải nén cạnh thư mục clone rồi khôi phục bằng khoi_phuc.py (tự tìm thư mục clone, kể cả bị lồng
-  1 cấp khi giải nén kiểu Windows; file khác đang có -> đổi tên; file hỏng -> dừng; skip-worktree; CARD_MANG không có -> cảnh báo).
+  1 cấp khi giải nén kiểu Windows; file khác đang có -> đổi tên; file hỏng -> dừng; skip-worktree; CARD_MANG không có -> cảnh báo;
+  tự tạo .venv + chạy test, test lỗi -> mã 1 và không hướng dẫn setup).
   Chỉ dùng thư mục tạm, git / card mạng GIẢ.
 """
 import json
@@ -64,15 +65,23 @@ class MigrateTest(unittest.TestCase):
         self.assertTrue((package / migrate_machine.RESTORE_SCRIPT).is_file())
         return clone, package
 
-    def restore(self, package, target=None, adapters=("Wi-Fi",)):
+    def restore(self, package, target=None, adapters=("Wi-Fi",), tests_ok=True):
         self.git_calls = []
+        self.venv_made = []
+
+        def fake_venv(folder):
+            self.venv_made.append(Path(folder))
+            python = migrate_machine._venv_python(Path(folder))
+            write(python, "")
+            return True, ""
 
         def fake_git(folder, args):
             self.git_calls.append((Path(folder), args))
             return True, ""
 
         return migrate_machine.restore(package, target, run_git=fake_git, list_adapters=lambda: list(adapters),
-                                       log=self.messages.append, clock=CLOCK)
+                                       log=self.messages.append, clock=CLOCK, make_venv=fake_venv,
+                                       run_tests=lambda _f: (tests_ok, "Ran 265 tests - " + ("OK" if tests_ok else "FAILED")))
 
     def test_pack_contents(self):
         package, zip_path = self.pack()
@@ -113,10 +122,14 @@ class MigrateTest(unittest.TestCase):
         self.assertFalse((clone / "state" / "proxy_state.json").exists())
         self.assertEqual(self.git_calls, [(clone.resolve(), ["update-index", "--skip-worktree", "config.py"])])
         self.assertTrue(any("Giữ nguyên 2/2 IPv6" in m for m in self.messages))
+        self.assertEqual(self.venv_made, [clone.resolve()])
+        self.assertTrue(any("[OK] Test: Ran 265 tests - OK" in m for m in self.messages))
+        self.assertFalse(any("python -m venv" in m for m in self.messages))
 
         self.messages.clear()
         self.assertEqual(self.restore(package), 0)  # chạy lại: file đã giống -> bỏ qua, không tạo thêm bản đổi tên
         self.assertTrue(any("đã giống" in m for m in self.messages))
+        self.assertEqual(self.venv_made, [])  # đã có .venv -> không tạo lại
         self.assertEqual(len(list(clone.glob("config.py.truoc-chuyen-may*"))), 1)
 
     def test_restore_from_nested_windows_extract(self):
@@ -146,12 +159,21 @@ class MigrateTest(unittest.TestCase):
         self.restore(package, adapters=("Ethernet",))
         self.assertTrue(any('CARD_MANG = "Wi-Fi" KHÔNG có' in m and "Ethernet" in m for m in self.messages))
 
+    def test_failed_tests_stop_before_setup(self):
+        _, zip_path = self.pack()
+        _, package = self.unzip_next_to_clone(zip_path)
+        self.assertEqual(self.restore(package, tests_ok=False), 1)
+        self.assertTrue(any("KHÔNG chạy setup" in m for m in self.messages))
+        self.assertFalse(any("setup_proxy.py" in m and "Giữ nguyên" in m for m in self.messages))
+
     def test_main_in_package_restores_without_arguments(self):
         _, zip_path = self.pack()
         clone, package = self.unzip_next_to_clone(zip_path)
         script = package / migrate_machine.RESTORE_SCRIPT
         with mock.patch.object(migrate_machine, "_run_git", return_value=(True, "")), \
                 mock.patch.object(migrate_machine, "_list_adapters", return_value=None), \
+                mock.patch.object(migrate_machine, "_make_venv", return_value=(True, "")), \
+                mock.patch.object(migrate_machine, "_run_tests", return_value=(True, "Ran 1 test - OK")), \
                 mock.patch("builtins.print"):
             self.assertEqual(migrate_machine.main([], script_path=script), 0)
         self.assertTrue((clone / ".env").is_file())
