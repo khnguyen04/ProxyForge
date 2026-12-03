@@ -1,10 +1,12 @@
 """
 File: proxy_tool/watchdog_logic.py
-Ngày cập nhật: 2026-11-25
+Ngày cập nhật: 2026-12-03
 Chức năng: Logic quyết định của watchdog (thuần Python, không gọi hệ thống -> test được).
   Từ những gì quan sát được trên máy, chọn MỨC SỬA nhẹ nhất, giữ IPv6 cũ của từng cổng khi còn giữ được
   (xem WATCHDOG.md mục 4):
-    chờ mạng < chạy lại 3proxy (giữ IP) < gắn lại đúng IPv6 cũ (giữ IP) < setup lại đầy đủ (đổi IP).
+    chờ mạng < chạy lại 3proxy (giữ IP) < gắn lại đúng IPv6 cũ (giữ IP) < setup lại đầy đủ
+    (từ 2026-12-03 setup cũng giữ IP theo bản lưu state\\ipv6-backup; chỉ đổi IP khi modem đổi dải /64).
+  IPv6 bị trùng với máy khác -> KHÔNG tự đổi IP (thường do máy phát proxy cũ còn giữ), chỉ báo lỗi để xử lý tay.
   Lỗi cục bộ chắc chắn (3proxy chết, IPv6 mất khỏi card) -> sửa ngay.
   Lỗi qua mạng (kiểm tra cổng thất bại) / dải IPv6 đổi -> chỉ sửa khi lặp lại 2 lượt liên tiếp.
 Các hàm / class chính:
@@ -27,7 +29,7 @@ class Action:
     NONE = "none"                # không làm gì
     RESTART = "restart_3proxy"   # chạy lại 3proxy với 3proxy.cfg hiện có (giữ IP)
     READD = "readd_addresses"    # gắn lại đúng IPv6 cũ rồi chạy lại 3proxy (giữ IP)
-    FULL_SETUP = "full_setup"    # setup lại đầy đủ (IPv6 mới)
+    FULL_SETUP = "full_setup"    # setup lại đầy đủ (giữ IPv6 theo bản lưu nếu cùng dải, khác dải thì IPv6 mới)
 
 
 class Status:
@@ -144,7 +146,8 @@ def decide_local(obs: Observation, memory: Memory) -> Decision | None:
         if memory.prefix_change_streak >= CONFIRM_ROUNDS:
             return Decision(
                 Action.FULL_SETUP, Status.REPAIRING,
-                f"Modem đổi dải IPv6 từ {state.get('prefix')} sang {current_prefix} -> setup lại (IPv6 các cổng sẽ đổi).",
+                f"Modem đổi dải IPv6 từ {state.get('prefix')} sang {current_prefix} -> setup lại: IPv6 các cổng sẽ đổi, "
+                "bản lưu IPv6 được ghi đè bằng bộ mới.",
             )
         return Decision(
             Action.NONE, Status.WARNING,
@@ -156,8 +159,10 @@ def decide_local(obs: Observation, memory: Memory) -> Decision | None:
     absent, not_ready, duplicate = classify_addresses(state.get("addresses") or [], obs.ipv6_records)
     if duplicate:
         return Decision(
-            Action.FULL_SETUP, Status.REPAIRING,
-            f"{len(duplicate)} IPv6 bị trùng với thiết bị khác trong mạng -> setup lại với IPv6 mới.",
+            Action.NONE, Status.ERROR,
+            f"{len(duplicate)} IPv6 bị trùng với thiết bị khác trong mạng (vd {duplicate[0]}), các cổng đó không ra mạng được. "
+            "Thường do máy phát proxy cũ vẫn giữ các IP này: chạy cleanup_proxy.py ở máy đó. "
+            "Không tự đổi IP để giữ IP cố định; muốn lấy IP mới: setup_proxy.py --ip-moi.",
         )
     if absent:
         return Decision(

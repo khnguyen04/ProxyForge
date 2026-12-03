@@ -1,10 +1,12 @@
 """
 File: cleanup_proxy.py
-Ngày cập nhật: 2026-11-25
+Ngày cập nhật: 2026-12-03
 Chức năng: Gỡ toàn bộ những gì setup_proxy.py đã tạo và đối chiếu với trạng thái ban đầu:
   dừng 3proxy, gỡ IPv6 (cả tạm và vĩnh viễn), xóa nhóm luật tường lửa, xóa file đã sinh
   (3proxy.cfg có thể chứa mật khẩu). Chỉ gỡ đúng những gì có trong file trạng thái.
   Ghi ý định "stopped" -> watchdog (nếu đã cài) KHÔNG tự dựng lại proxy. Không gỡ watchdog.
+  Trước khi gỡ: lưu IPv6 đang dùng vào state\\ipv6-backup\\ipv6_pinned.json (KHÔNG xóa file này) -> setup lại
+  (trên máy này hoặc máy mới cùng modem, chép cả thư mục state\\ipv6-backup) dùng lại đúng các IPv6 đó.
 Các hàm chính:
   - main(): ghi ý định tắt, giữ khóa thao tác, gỡ
   - run_cleanup(): gỡ + đối chiếu + báo "ĐÃ SẠCH" hoặc liệt kê phần còn sót
@@ -14,7 +16,7 @@ from __future__ import annotations
 
 import sys
 
-from proxy_tool import control, ip_tools, paths, windows_net
+from proxy_tool import control, ip_tools, ipv6_pins, paths, windows_net
 from proxy_tool import state as state_store
 from proxy_tool.teardown import remove_generated_files, teardown
 
@@ -50,6 +52,12 @@ def run_cleanup() -> int:
         print("[OK] Không còn gì để gỡ.")
         return 0
 
+    try:
+        if ipv6_pins.save_from_state(paths.PINS_FILE, state, reason="cleanup_proxy"):
+            print(f"[*] Đã lưu {len(state.get('entries') or [])} IPv6 vào {paths.PINS_FILE.relative_to(paths.ROOT)} "
+                  "(setup lại sẽ dùng lại đúng các IPv6 này).")
+    except OSError as exc:
+        print(f"[!] Không ghi được bản lưu IPv6: {exc}")
     try:
         report = teardown(state)
         current = windows_net.get_interface_ipv6(state["interface"])

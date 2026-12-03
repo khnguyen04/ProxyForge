@@ -303,8 +303,20 @@ def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None
             else:
                 self._send(404, "Không có trang này.", "text/plain; charset=utf-8")
 
+        def _discard_body(self) -> None:
+            """Đọc bỏ phần thân yêu cầu trước khi từ chối sớm. Windows: đóng kết nối khi còn dữ liệu chưa đọc
+            -> gửi RST, máy gọi có thể mất luôn câu trả lời (WinError 10053). Chỉ đọc khi độ dài hợp lệ và nhỏ."""
+            length = self.headers.get("Content-Length", "")
+            if not (length.isascii() and length.isdigit()) or len(length) > 9 or int(length) > MAX_UPDATE_BYTES:
+                return
+            try:
+                self.rfile.read(int(length))
+            except OSError:
+                self.close_connection = True
+
         def do_POST(self) -> None:  # noqa: N802 - tên do http.server quy định
             if not is_client_allowed(self.client_address[0], get_subnet()):
+                self._discard_body()
                 self._send_json(403, {"error": "Chỉ máy trong LAN được xem."})
                 return
             if self.path == LIST_DATA_PATH and get_proxy_list is not None:
@@ -314,11 +326,13 @@ def make_server(host: str, port: int, get_status, get_subnet, get_log_lines=None
             elif self.path == LIST_SPEED_PATH and run_speed_test is not None:
                 limit = MAX_POST_BYTES
             else:
+                self._discard_body()
                 self._send_json(404, {"error": "Không có trang này."})
                 return
             # Bắt buộc JSON: trang web lạ không gửi được yêu cầu này bằng form thường
             length = self.headers.get("Content-Length", "")
             if self.headers.get_content_type() != "application/json" or not (length.isascii() and length.isdigit()):
+                self._discard_body()
                 self._send_json(400, {"error": "Yêu cầu không hợp lệ."})
                 return
             if len(length) > 9 or int(length) > limit:

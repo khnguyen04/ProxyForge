@@ -5,9 +5,12 @@ Chức năng: Test trang danh sách proxy (proxy_tool.proxy_list, proxy_list_pag
   mật khẩu, giới hạn nhập sai (kể cả nhiều yêu cầu cùng lúc), đọc danh sách, tình trạng sử dụng,
   không lộ dữ liệu khi sai mật khẩu, yêu cầu sai định dạng - qua HTTP thật trên 127.0.0.1.
   Fallback IPv4 theo cổng + blacklist: cột fallback, lưu + áp dụng, áp dụng lỗi thì trả lại file cũ, khóa thao tác.
+  Từ chối sớm (403 / 404) vẫn đọc hết thân yêu cầu (tránh WinError 10053 trên Windows).
 """
 import contextlib
+import email.message
 import http.client
+import io
 import json
 import subprocess
 import tempfile
@@ -363,6 +366,32 @@ class HttpTest(ProxyListBase):
             code, body, _ = self.post(port, PASSWORD)
         self.assertEqual(code, 403)
         self.assertNotIn("secret_x", body)
+
+    def test_early_reject_reads_body_first(self):
+        # Laptop Windows 2026-12-03: từ chối sớm mà không đọc thân yêu cầu -> đóng kết nối gửi RST -> WinError 10053.
+        # Gọi thẳng handler để kiểm tra chắc chắn (lỗi thật chỉ thỉnh thoảng xảy ra qua mạng).
+        server = status_page.make_server("127.0.0.1", 0, lambda: {"overall": "ok"}, lambda: "", None, None, None)
+        self.addCleanup(server.server_close)
+        handler_class = server.RequestHandlerClass
+
+        def run_post(path, body, length=None, allowed=True):
+            handler = handler_class.__new__(handler_class)
+            handler.client_address, handler.path = ("127.0.0.1", 50000), path
+            handler.request_version, handler.command, handler.requestline = "HTTP/1.0", "POST", f"POST {path} HTTP/1.0"
+            handler.headers = email.message.Message()
+            handler.headers["Content-Type"] = "application/json"
+            handler.headers["Content-Length"] = str(len(body) if length is None else length)
+            handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+            with mock.patch.object(status_page, "is_client_allowed", return_value=allowed):
+                handler.do_POST()
+            return handler.rfile.tell(), handler.wfile.getvalue().split(b"\r\n", 1)[0]
+
+        body = json.dumps({"password": PASSWORD}).encode("utf-8")
+        self.assertEqual(run_post(LIST_DATA_PATH, body), (len(body), b"HTTP/1.0 404 Not Found"))  # trang danh sách tắt
+        self.assertEqual(run_post(LIST_DATA_PATH, body, allowed=False), (len(body), b"HTTP/1.0 403 Forbidden"))
+        self.assertEqual(run_post("/khac", body), (len(body), b"HTTP/1.0 404 Not Found"))
+        read, status = run_post(LIST_DATA_PATH, body, length=999999, allowed=False)  # quá lớn -> không cố đọc
+        self.assertEqual((read, status), (0, b"HTTP/1.0 403 Forbidden"))
 
 
 if __name__ == "__main__":

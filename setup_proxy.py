@@ -1,15 +1,18 @@
 """
 File: setup_proxy.py
-Ngày cập nhật: 2026-12-02
+Ngày cập nhật: 2026-12-03
 Chức năng: Tạo hệ thống IPv6 proxy bằng 3proxy trên Windows (viết lại từ script gốc của người dùng).
-  Các bước: kiểm tra cấu hình -> gỡ lần chạy trước (nếu có) -> nhận diện dải /64 của card
-  -> sinh IPv6 ngẫu nhiên -> gắn vào card (skipassource, MODE="test" thì gắn tạm)
+  Các bước: kiểm tra cấu hình -> gỡ lần chạy trước (nếu có, lưu IPv6 của nó vào bản lưu trước) -> nhận diện dải /64 của card
+  -> chọn IPv6: cùng dải với bản lưu state\\ipv6-backup\\ipv6_pinned.json thì GIỮ ĐÚNG IPv6 cũ của từng proxy,
+     chưa có thì sinh ngẫu nhiên (proxy_tool/ipv6_pins.py) -> gắn vào card (skipassource, MODE="test" thì gắn tạm)
   -> chờ IPv6 sẵn sàng -> mở tường lửa (chỉ 3proxy.exe, chỉ dải LAN) -> sinh 3proxy.cfg + danh sách proxy
   -> chạy 3proxy. Lỗi ở bất kỳ bước nào -> tự hoàn tác những gì đã làm.
-  Chạy xong -> ghi ý định "running" cho watchdog. Watchdog cũng gọi run_setup() (3proxy chạy ngầm).
+  Chạy xong -> lưu IPv6 vào bản lưu + ghi ý định "running" cho watchdog. Watchdog cũng gọi run_setup() (3proxy chạy ngầm).
+  Modem đổi dải /64 -> không giữ được IP cũ -> sinh mới, ghi dòng "[CẢNH BÁO] ..." (watchdog đưa lên trang) và lưu đè bản lưu.
 Các hàm chính:
-  - main(): chạy tay (giữ khóa thao tác để không chồng với watchdog / cleanup)
-  - run_setup(background): luồng chính, trả về mã thoát (0 = thành công)
+  - main(argv): chạy tay (giữ khóa thao tác để không chồng với watchdog / cleanup); --ip-moi = bỏ bộ IPv6 cũ, lấy mới
+  - run_setup(background, new_ips): luồng chính, trả về mã thoát (0 = thành công)
+  - choose_addresses(settings, prefix, existing, new_ips): chọn IPv6 theo bản lưu, ghi thông báo
   - set_log_sink(func): đổi nơi ghi thông báo (watchdog ghi vào log của nó)
   - ensure_environment(settings): kiểm tra Windows, quyền Admin, file 3proxy.exe
   - cleanup_previous_run(): gỡ lần chạy trước theo file trạng thái
@@ -18,19 +21,24 @@ Các hàm chính:
   - write_outputs(...): ghi 3proxy.cfg (kèm fallback IPv4 theo cổng, đọc state\\ipv4_fallback.json) và file danh sách cho Launcher
   - rollback(state): hoàn tác khi lỗi
 Cách chạy (PowerShell "Run as administrator", tại thư mục dự án):
-  .venv\\Scripts\\python -X utf8 setup_proxy.py
+  .venv\\Scripts\\python -X utf8 setup_proxy.py            (giữ IPv6 cũ nếu có bản lưu cùng dải)
+  .venv\\Scripts\\python -X utf8 setup_proxy.py --ip-moi   (bỏ bộ IPv6 cũ, lấy bộ mới; hỏi xác nhận)
 """
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from proxy_tool import control, fallback, ip_tools, paths, process_tools, proxy_config, windows_net
+from proxy_tool import control, fallback, ip_tools, ipv6_pins, paths, process_tools, proxy_config, windows_net
 from proxy_tool import state as state_store
 from proxy_tool.settings import Settings, load_settings, validate_settings
 from proxy_tool.teardown import remove_generated_files, teardown
+
+
+WARNING_TAG = "[CẢNH BÁO]"  # watchdog đưa các dòng bắt đầu bằng nhãn này lên lịch sử trang trạng thái
 
 
 class SetupError(Exception):
@@ -77,6 +85,8 @@ def cleanup_previous_run() -> list[str] | None:
     if not old_state:
         return None
     log("[*] Phát hiện lần chạy trước -> gỡ trước khi tạo mới...")
+    if ipv6_pins.save_from_state(paths.PINS_FILE, old_state, reason="setup: gỡ lần chạy trước"):
+        log(f"[*] Đã lưu IPv6 của lần chạy trước vào {paths.PINS_FILE.relative_to(paths.ROOT)}.")
     report = teardown(old_state, log=log)
     if not report.ok:
         raise SetupError("Gỡ lần chạy trước chưa sạch. Chạy cleanup_proxy.py để xem chi tiết rồi thử lại.")
@@ -143,6 +153,29 @@ def write_outputs(settings: Settings, entries, lan_ip: str, lan_subnet: str, cho
     return [str(path.relative_to(paths.ROOT)) for path in files]
 
 
+def choose_addresses(settings: Settings, prefix: ipaddress.IPv6Network, existing: list[str],
+                     new_ips: bool = False) -> ipv6_pins.PinPlan:
+    """Chọn IPv6 cho từng proxy theo bản lưu (giữ IP cũ khi cùng dải) và ghi thông báo."""
+    pins = ipv6_pins.load_pins(paths.PINS_FILE)
+    plan = ipv6_pins.plan_addresses(prefix, settings.count, pins, exclude=existing, use_pins=not new_ips)
+    backup = paths.PINS_FILE.relative_to(paths.ROOT)
+    if new_ips and pins:
+        log(f"{WARNING_TAG} Chạy với --ip-moi: bỏ bộ IPv6 cũ, lấy {plan.fresh} IPv6 mới (bản lưu {backup} sẽ được ghi đè).")
+    elif plan.prefix_changed:
+        log(f"{WARNING_TAG} Dải IPv6 đổi từ {plan.old_prefix} sang {prefix}: không giữ được IPv6 cũ. "
+            f"Lấy {plan.fresh} IPv6 mới và lưu đè bản lưu {backup}.")
+    elif pins is None:
+        log(f"[*] Chưa có bản lưu IPv6 ({backup}) -> sinh {plan.fresh} IPv6 mới, setup xong sẽ lưu lại.")
+    else:
+        log(f"[+] Giữ nguyên {plan.kept}/{settings.count} IPv6 theo bản lưu {backup}.")
+        if plan.unusable:
+            log(f"{WARNING_TAG} {len(plan.unusable)} IPv6 trong bản lưu không dùng được (vd {plan.unusable[0]}) "
+                "-> các proxy đó nhận IPv6 mới.")
+        if plan.fresh > len(plan.unusable):
+            log(f"[*] {plan.fresh - len(plan.unusable)} proxy chưa có trong bản lưu -> IPv6 mới.")
+    return plan
+
+
 def rollback(state: dict | None) -> None:
     if not state:
         return
@@ -178,17 +211,35 @@ def print_summary(settings: Settings, state: dict, lan_ip: str, lan_subnet: str)
         log("  Lưu ý    : khởi động lại máy chỉ xóa IPv6; luật tường lửa vẫn còn -> vẫn nên chạy cleanup_proxy.py.")
 
 
-def main() -> int:
+def confirm_new_ips(read=input) -> bool:
+    """--ip-moi: hỏi lại vì bộ IPv6 cũ sẽ mất hẳn (các điện thoại ảo ra Internet bằng IP khác)."""
+    log(f"{WARNING_TAG} --ip-moi: TẤT CẢ proxy sẽ đổi sang IPv6 mới, bộ IPv6 cũ trong bản lưu bị ghi đè.")
+    try:
+        answer = read("  Gõ DOI để xác nhận (Enter để hủy): ")
+    except EOFError:
+        answer = ""
+    return answer.strip().upper() == "DOI"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Tạo IPv6 proxy bằng 3proxy (giữ IPv6 cũ theo bản lưu nếu cùng dải).")
+    parser.add_argument("--ip-moi", dest="new_ips", action="store_true",
+                        help="bỏ bộ IPv6 cũ trong bản lưu, lấy bộ IPv6 mới cho tất cả proxy")
+    args = parser.parse_args(argv)
+    if args.new_ips and not confirm_new_ips():
+        log("[*] Đã hủy, không thay đổi gì.")
+        return 1
     try:
         with control.OperationLock(paths.OPS_LOCK_FILE, timeout=300):
-            return run_setup(background=False)
+            return run_setup(background=False, new_ips=args.new_ips)
     except control.LockTimeout as exc:
         log(f"[LỖI] {exc}")
         return 1
 
 
-def run_setup(background: bool = False) -> int:
-    """Luồng setup đầy đủ. background=True: 3proxy chạy ngầm (watchdog, tài khoản SYSTEM)."""
+def run_setup(background: bool = False, new_ips: bool = False) -> int:
+    """Luồng setup đầy đủ. background=True: 3proxy chạy ngầm (watchdog, tài khoản SYSTEM).
+    new_ips=True: không dùng bản lưu IPv6 (lấy bộ mới, ghi đè bản lưu khi xong)."""
     log("=== TẠO IPv6 PROXY BẰNG 3PROXY ===")
     settings = load_settings(env_file=paths.ENV_FILE)
     errors = validate_settings(settings)
@@ -213,7 +264,8 @@ def run_setup(background: bool = False) -> int:
             baseline = ip_tools.manual_addresses(ipv6_records)
 
         existing = [record.get("IPAddress", "") for record in ipv6_records]
-        addresses = ip_tools.generate_ipv6_addresses(prefix, settings.count, exclude=existing)
+        plan = choose_addresses(settings, prefix, existing, new_ips)
+        addresses = plan.addresses
         entries = proxy_config.build_entries(settings, addresses)
 
         # Ghi trạng thái TRƯỚC khi gắn để dù lỗi / tắt ngang vẫn gỡ được
@@ -245,7 +297,15 @@ def run_setup(background: bool = False) -> int:
             raise SetupError(f"Gắn IPv6 lỗi {len(failed)}/{len(addresses)} địa chỉ. {detail}")
 
         log("[*] Chờ IPv6 qua bước kiểm tra trùng (DAD)...")
-        windows_net.wait_until_ready(settings.interface, addresses)
+        try:
+            windows_net.wait_until_ready(settings.interface, addresses)
+        except RuntimeError as exc:
+            if plan.kept and "trùng" in str(exc):
+                raise SetupError(
+                    f"{exc}\n    IPv6 lấy theo bản lưu đang bị máy khác giữ - thường là máy phát proxy cũ chưa gỡ.\n"
+                    "    Chạy cleanup_proxy.py ở máy cũ rồi chạy lại setup. Muốn bỏ IP cũ, lấy IP mới: setup_proxy.py --ip-moi"
+                ) from None
+            raise
 
         log("[*] Mở tường lửa cho các cổng proxy (chỉ 3proxy.exe, chỉ dải LAN)...")
         state["status"] = "adding_firewall"
@@ -266,6 +326,10 @@ def run_setup(background: bool = False) -> int:
         state["process_started_at"] = datetime.now().isoformat(timespec="seconds")
         state["status"] = "running"
         state_store.save_state(paths.STATE_FILE, state)
+        try:
+            ipv6_pins.save_from_state(paths.PINS_FILE, state, reason="setup --ip-moi" if new_ips else "setup")
+        except OSError as exc:
+            log(f"{WARNING_TAG} Không ghi được bản lưu IPv6 {paths.PINS_FILE.relative_to(paths.ROOT)}: {exc}")
         control.set_desired(paths.DESIRED_FILE, control.RUNNING, by="watchdog" if background else "setup_proxy")
 
         print_summary(settings, state, lan_ip, lan_subnet)

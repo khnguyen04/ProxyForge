@@ -1,6 +1,6 @@
 """
 File: tests/test_watchdog_logic.py
-Ngày cập nhật: 2026-11-25
+Ngày cập nhật: 2026-12-03
 Chức năng: Test logic quyết định của watchdog (proxy_tool.watchdog_logic): chọn mức sửa nhẹ nhất,
   giữ IPv6 cũ khi được, chỉ sửa lỗi qua mạng / đổi dải khi lặp lại 2 lượt, không sửa khi đã tắt chủ động.
 """
@@ -116,9 +116,13 @@ class DecideLocalTest(unittest.TestCase):
         decision = decide_local(make_obs(ipv6_records=records), Memory())
         self.assertEqual((decision.action, decision.status), (Action.NONE, Status.BUSY))
 
-    def test_duplicate_address_full_setup(self):
+    def test_duplicate_address_reported_without_changing_ips(self):
+        # Giữ IP cố định (2026-12-03): trùng IP thường do máy phát proxy cũ còn giữ -> chỉ báo lỗi, không tự đổi IP
         records = base_records(extra=[record(ADDRS[0]), record(ADDRS[1], state="Duplicate")])
-        self.assertEqual(decide_local(make_obs(ipv6_records=records), Memory()).action, Action.FULL_SETUP)
+        decision = decide_local(make_obs(ipv6_records=records), Memory())
+        self.assertEqual((decision.action, decision.status), (Action.NONE, Status.ERROR))
+        self.assertIn(ADDRS[1], decision.reason)
+        self.assertIn("cleanup_proxy.py", decision.reason)
 
     def test_missing_cfg_full_setup(self):
         self.assertEqual(decide_local(make_obs(cfg_exists=False), Memory()).action, Action.FULL_SETUP)

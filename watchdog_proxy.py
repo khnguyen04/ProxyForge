@@ -11,6 +11,8 @@ Chức năng: Watchdog tự kiểm tra / tự sửa proxy + trang trạng thái 
     bật / tắt fallback IPv4 theo từng proxy + sửa blacklist (lưu xong chạy lại 3proxy, giữ IPv6; make_list_service);
     tab "Sức khỏe mạng": độ trễ lấy từ mỗi lượt kiểm tra (Watchdog._record_health -> state\\network_health.json),
     tốc độ đường mạng đo khi bấm nút trên trang.
+  - IPv6 cố định: mỗi lượt, proxy đang chạy thì đồng bộ bản lưu state\\ipv6-backup\\ipv6_pinned.json (Watchdog._sync_pins);
+    setup lại giữ IPv6 theo bản lưu. Dòng "[CẢNH BÁO]" của setup (vd modem đổi dải -> IPv6 mới) được đưa lên lịch sử trang.
   - Mở cổng trang thất bại = đã có watchdog khác chạy -> thoát (không chạy 2 bản).
   - Log: logs\\watchdog.log (xoay vòng). Trạng thái + lịch sử: state\\watchdog_status.json.
 Các hàm / class chính:
@@ -37,7 +39,7 @@ from pathlib import Path
 
 import apply_config
 import setup_proxy
-from proxy_tool import checker, control, paths, process_tools, proxy_config, windows_net
+from proxy_tool import checker, control, ipv6_pins, paths, process_tools, proxy_config, windows_net
 from proxy_tool.net_health import NetworkHealth
 from proxy_tool import state as state_store
 from proxy_tool.proxy_list import ProxyListService
@@ -222,6 +224,7 @@ class Watchdog:
             return self._report(Decision(Action.NONE, Status.ERROR, "Cấu hình lỗi: " + " ".join(errors)), None, None)
 
         obs, state = self.observe(settings)
+        self._sync_pins(state)
         decision = decide_local(obs, self.memory)
         results = None
         from_checks = False
@@ -264,6 +267,21 @@ class Watchdog:
             self.logger.info("%s: %s", decision.status, decision.reason)
         self._last_status = (decision.status, decision.reason)
         return decision.status
+
+    def _sync_pins(self, state: dict | None) -> None:
+        """Proxy đang chạy -> bản lưu IPv6 khớp với IPv6 đang dùng (chỉ ghi khi khác). Lỗi chỉ ghi log."""
+        if not state or state.get("status") != "running":
+            return
+        try:
+            if ipv6_pins.save_from_state(paths.PINS_FILE, state, reason="watchdog"):
+                self.logger.info("Đã cập nhật bản lưu IPv6 %s.", paths.PINS_FILE)
+        except OSError as exc:
+            self.logger.warning("Không ghi được bản lưu IPv6: %s", exc)
+
+    def _setup_message(self, message: str) -> None:
+        self.logger.info("[setup] %s", message)
+        if message.startswith(setup_proxy.WARNING_TAG):
+            self.store.add_event("warn", message[len(setup_proxy.WARNING_TAG):].strip())
 
     def _record_health(self, results) -> None:
         if self.health is None or not results:
@@ -333,7 +351,7 @@ class Watchdog:
         return setup_proxy.run_setup(background=True)
 
     def full_setup(self) -> None:
-        setup_proxy.set_log_sink(lambda message: self.logger.info("[setup] %s", message))
+        setup_proxy.set_log_sink(self._setup_message)
         try:
             code = self.setup_runner()
         finally:

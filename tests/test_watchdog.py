@@ -2,7 +2,7 @@
 File: tests/test_watchdog.py
 Ngày cập nhật: 2026-12-03
 Chức năng: Test watchdog_proxy.py (một lượt kiểm tra / sửa, xác nhận "Đã ổn", lỗi khi sửa, tắt chủ động)
-  ghi độ trễ cho tab "Sức khỏe mạng" và các hàm phụ của install_watchdog.py. Dùng mạng / tiến trình / kiểm tra cổng GIẢ và thư mục tạm,
+  ghi độ trễ cho tab "Sức khỏe mạng", đồng bộ bản lưu IPv6 cố định, cảnh báo của setup lên trang và các hàm phụ của install_watchdog.py. Dùng mạng / tiến trình / kiểm tra cổng GIẢ và thư mục tạm,
   không đụng hệ thống.
 """
 import logging
@@ -13,7 +13,7 @@ from unittest import mock
 
 import install_watchdog
 import watchdog_proxy
-from proxy_tool import control, paths
+from proxy_tool import control, ipv6_pins, paths
 from proxy_tool import state as state_store
 from proxy_tool.checker import CheckResult
 from proxy_tool.process_tools import StartResult
@@ -115,6 +115,7 @@ class WatchdogCycleTest(unittest.TestCase):
         patches = {
             "ROOT": root, "STATE_FILE": root / "state" / "proxy_state.json", "DESIRED_FILE": root / "state" / "desired.json",
             "CFG_FILE": root / "output" / "3proxy.cfg", "OPS_LOCK_FILE": root / "state" / "ops.lock",
+            "PINS_FILE": root / "state" / "ipv6-backup" / "ipv6_pinned.json",
         }
         for name, value in patches.items():
             patcher = mock.patch.object(paths, name, value)
@@ -204,6 +205,22 @@ class WatchdogCycleTest(unittest.TestCase):
         status = self.make(setup_runner=lambda: 1).run_cycle_locked()
         self.assertEqual(status, "error")
         self.assertIn("Sửa thất bại", self.store.snapshot()["message"])
+
+    def test_running_proxy_synced_to_ipv6_backup(self):
+        self.make().run_cycle_locked()
+        pins = ipv6_pins.load_pins(paths.PINS_FILE)
+        self.assertEqual(pins.prefix, PREFIX)
+        self.assertEqual([pins.entries[i]["ipv6"] for i in sorted(pins.entries)], ADDRS)
+
+    def test_setup_warning_goes_to_page_history(self):
+        def runner():
+            watchdog_proxy.setup_proxy.log(f"{watchdog_proxy.setup_proxy.WARNING_TAG} Dải IPv6 đổi từ A sang B.")
+            watchdog_proxy.setup_proxy.log("[*] dòng thường")
+            return 0
+
+        self.make(setup_runner=runner).full_setup()
+        events = self.store.snapshot()["history"]
+        self.assertEqual([(e["level"], e["text"]) for e in events], [("warn", "Dải IPv6 đổi từ A sang B.")])
 
     def test_lock_busy(self):
         with control.OperationLock(paths.OPS_LOCK_FILE, timeout=0):
