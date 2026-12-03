@@ -15,7 +15,8 @@ Các hàm / hằng chính:
   - LIST_PATH, LIST_DATA_PATH, LIST_UPDATE_PATH, LIST_SPEED_PATH: đường dẫn trang, lấy dữ liệu,
     cập nhật fallback / blacklist, đo tốc độ
   - render_list_html(page_style): dựng trang
-  - JavaScript: showTab, showLogin, applyData, renderList, updateSelection, copyLines, sendUpdate, setFallback,
+  - Nút "⟳ Làm mới" cạnh tiêu đề (hiện sau khi đăng nhập): tải lại mọi tab bằng mật khẩu đang giữ, không phải nhập lại.
+  - JavaScript: showTab, showLogin, applyData, refreshAll, renderList, updateSelection, copyLines, sendUpdate, setFallback,
     cleanInput / isValidDomain (giống normalize_domain phía Python), addRow, refreshBlacklist, loadBlacklist,
     renderHealth, latencyVerdict / speedVerdict, renderHourChart, runSpeedTest
   - Dữ liệu "health" trang cần (máy chủ trả kèm trong dữ liệu danh sách):
@@ -69,6 +70,8 @@ __PAGE_STYLE__
   .pill.on { background: #dcfce7; color: #15803d; }
   .pill.off { background: #f3f4f6; color: #6b7280; }
   .note { max-width: 780px; }
+  .titleRow { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .titleRow h1 { margin-right: 4px; }
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; max-width: 920px; margin: 12px 0; }
   .tile, .chartBox { box-sizing: border-box; }
   .tile { background: #fff; border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; }
@@ -97,7 +100,11 @@ __PAGE_STYLE__
 </head>
 <body>
 <p><a href="/">&larr; Về trang trạng thái</a></p>
-<h1>Danh sách proxy (SOCKS5)</h1>
+<div class="titleRow">
+  <h1>Danh sách proxy (SOCKS5)</h1>
+  <button id="refreshAll" type="button" class="secondary" title="Tải lại danh sách, tình trạng, sức khỏe mạng (không cần nhập lại mật khẩu)" hidden>⟳ Làm mới</button>
+  <span id="refreshMessage" class="muted" role="status"></span>
+</div>
 
 <section id="viewLogin">
   <form id="loginForm">
@@ -255,6 +262,8 @@ function showLogin() {
   byId("password").value = "";
   byId("loginError").textContent = "";
   byId("viewMain").hidden = true;
+  byId("refreshAll").hidden = true;
+  byId("refreshMessage").textContent = "";
   byId("viewLogin").hidden = false;
 }
 
@@ -301,6 +310,8 @@ byId("loginForm").addEventListener("submit", async (event) => {
       byId("saveMessage").textContent = "";
       byId("viewLogin").hidden = true;
       byId("viewMain").hidden = false;
+      byId("refreshAll").hidden = false;
+      byId("refreshMessage").textContent = "";
     } else {
       byId("loginError").textContent = data.error;
     }
@@ -312,6 +323,39 @@ byId("loginForm").addEventListener("submit", async (event) => {
     if (!byId("viewLogin").hidden) byId("password").focus();
   }
 });
+
+// Nút "Làm mới": tải lại mọi nội dung bằng mật khẩu đang giữ trong trang (không phải đăng nhập lại).
+// Giữ tab đang mở, các dòng đang chọn và blacklist đang sửa dở.
+async function refreshAll() {
+  if (busy || !password) return;
+  const button = byId("refreshAll");
+  const message = byId("refreshMessage");
+  const picked = new Set(selectedIndexes().map((i) => items[i].port));
+  button.disabled = true;
+  button.textContent = "⟳ Đang tải...";
+  message.textContent = "";
+  message.className = "muted";
+  try {
+    const [response, data] = await postJson("__DATA_PATH__", { password });
+    if (response.ok) {
+      applyData(data, true);
+      rowBoxes().forEach((box, i) => { box.checked = picked.has(items[i].port); });
+      updateSelection();
+      message.textContent = "Đã làm mới lúc " + new Date().toLocaleTimeString("vi-VN");
+    } else {
+      message.className = "bad";
+      message.textContent = "❌ " + data.error;
+      if (response.status === 401 || response.status === 429 || response.status === 403) setTimeout(showLogin, 3000);
+    }
+  } catch (error) {
+    message.className = "bad";
+    message.textContent = "❌ Không tải được. Kiểm tra kết nối tới laptop phát proxy rồi thử lại.";
+  } finally {
+    button.disabled = false;
+    button.textContent = "⟳ Làm mới";
+  }
+}
+byId("refreshAll").addEventListener("click", refreshAll);
 
 // Gửi thay đổi fallback / blacklist. Máy chủ lưu rồi chạy lại 3proxy, trả về dữ liệu mới.
 async function sendUpdate(change, messageEl, keepEdits) {

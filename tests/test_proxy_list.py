@@ -1,6 +1,6 @@
 """
 File: tests/test_proxy_list.py
-Ngày cập nhật: 2026-12-02
+Ngày cập nhật: 2026-12-03
 Chức năng: Test trang danh sách proxy (proxy_tool.proxy_list, proxy_list_page và đường dẫn trong status_page):
   mật khẩu, giới hạn nhập sai (kể cả nhiều yêu cầu cùng lúc), đọc danh sách, tình trạng sử dụng,
   không lộ dữ liệu khi sai mật khẩu, yêu cầu sai định dạng - qua HTTP thật trên 127.0.0.1.
@@ -296,6 +296,7 @@ class HttpTest(ProxyListBase):
         for text in ("secret_x", PASSWORD, "__PAGE_STYLE__", "__DATA_PATH__", 'http-equiv="refresh"'):
             self.assertNotIn(text, page)
         self.assertIn(r'lines.join("\n")', page)
+        self.assertIn('id="refreshAll"', page)  # nút Làm mới: tải lại bằng mật khẩu đang giữ, không phải đăng nhập lại
 
         code, body, _ = self.post(port, "sai")
         self.assertEqual(code, 401)
