@@ -1,6 +1,6 @@
 """
 File: tests/test_net_health.py
-Ngày cập nhật: 2026-12-03
+Ngày cập nhật: 2026-12-04
 Chức năng: Test tab "Sức khỏe mạng" (proxy_tool/net_health.py + phần nối vào proxy_list / status_page / checker):
   tóm tắt độ trễ từng lượt, gộp 1 giờ qua / 24 giờ trước đó, biểu đồ theo giờ, lưu / đọc lại file, đo tốc độ
   (socket GIẢ, đồng hồ GIẢ - KHÔNG gửi gì ra mạng), khóa 1 lần đo, thời gian chờ giữa 2 lần đo, mật khẩu, đường dẫn HTTP.
@@ -167,7 +167,7 @@ class SpeedMeasureTest(unittest.TestCase):
 
     def test_http_connect_tunnel_rejected(self):
         sock = FakeSock([b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"])
-        with mock.patch.object(net_health.socket, "create_connection", return_value=sock):
+        with mock.patch.object(net_health.self_ports, "connect", return_value=sock):
             with self.assertRaisesRegex(SpeedTestError, "407"):
                 open_tunnel("http", LAN_IP, 10001, "u", "p")
         self.assertIn(b"CONNECT speed.cloudflare.com:443 HTTP/1.1", bytes(sock.sent))

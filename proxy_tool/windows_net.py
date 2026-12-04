@@ -1,6 +1,6 @@
 """
 File: proxy_tool/windows_net.py
-Ngày cập nhật: 2026-12-01
+Ngày cập nhật: 2026-12-04
 Chức năng: Thao tác mạng Windows qua PowerShell / netsh: đọc địa chỉ của card, gắn / gỡ IPv6,
   tạo / xóa luật tường lửa, kiểm tra cổng, task watchdog trong Task Scheduler.
   Mỗi thao tác chạy MỘT lần PowerShell cho cả danh sách.
@@ -225,7 +225,8 @@ _BODY_ESTABLISHED = r"""
         if (-not $wanted.ContainsKey($port)) { continue }
         $local = [string]$c.LocalEndPoint.Address
         $remote = [string]$c.RemoteEndPoint.Address
-        $found["$port|$local|$remote"] = [pscustomobject]@{ port = $port; local = $local; remote = $remote }
+        $rport = [int]$c.RemoteEndPoint.Port
+        $found["$port|$local|$remote|$rport"] = [pscustomobject]@{ port = $port; local = $local; remote = $remote; remote_port = $rport }
     }
     $result = @($found.Values)
 """
@@ -415,7 +416,7 @@ def get_listening_ports(ports: list[int]) -> list[int]:
 
 
 def get_established_connections(ports: list[int]) -> list[dict]:
-    """[{port, local, remote}] các kết nối TCP đang mở vào những cổng này (đã gộp trùng)."""
+    """[{port, local, remote, remote_port}] các kết nối TCP đang mở vào những cổng này (remote_port = cổng nguồn của máy gọi)."""
     return _as_list(run_powershell(_BODY_ESTABLISHED, {"ports": list(ports)}, timeout=30))
 
 

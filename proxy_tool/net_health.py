@@ -1,6 +1,6 @@
 """
 File: proxy_tool/net_health.py
-Ngày cập nhật: 2026-12-03
+Ngày cập nhật: 2026-12-04
 Chức năng: Số liệu cho tab "Sức khỏe mạng" của trang /danh-sach. Mọi proxy dùng chung 1 đường mạng nên chỉ số là chung.
   - Độ trễ: lấy từ lượt kiểm tra 5 phút sẵn có của watchdog (CheckResult.elapsed_ms, chỉ TCP, chỉ lượt OK),
     KHÔNG gửi thêm gói nào. Mỗi lượt lưu gọn (số lượt, tổng, tổng bình phương, số lỗi), giữ KEEP_SECONDS.
@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import checker
+from . import checker, self_ports
 from .proxy_usage import relative_text
 
 FILE_VERSION = 1
@@ -150,7 +150,7 @@ def _read_head(sock) -> tuple[int, bytes]:
 def open_tunnel(kind: str, proxy_host: str, proxy_port: int, user: str, password: str,
                 host: str = SPEED_HOST, port: int = SPEED_PORT, timeout: float = SPEED_TIMEOUT):
     """Mở kết nối HTTPS tới host:port đi qua proxy (SOCKS5 CONNECT hoặc HTTP CONNECT)."""
-    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    sock = self_ports.connect(proxy_host, proxy_port, timeout=timeout)  # cổng nguồn kiểm tra -> không tính là đang dùng
     try:
         sock.settimeout(timeout)
         if kind == "socks5":

@@ -1,6 +1,6 @@
 """
 File: tests/test_windows_net.py
-Ngày cập nhật: 2026-12-01
+Ngày cập nhật: 2026-12-04
 Chức năng: Test phần gọi PowerShell / netsh (proxy_tool.windows_net) bằng runner giả - không đụng hệ thống.
 """
 import base64
@@ -106,7 +106,7 @@ class WaitUntilReadyTest(unittest.TestCase):
 
 class EstablishedConnectionsTest(unittest.TestCase):
     def test_single_result_becomes_list(self):
-        row = {"port": 10001, "local": "192.168.0.174", "remote": "192.168.0.50"}
+        row = {"port": 10001, "local": "192.168.0.174", "remote": "192.168.0.50", "remote_port": 50123}
         with mock.patch.object(windows_net, "run_powershell", return_value=row) as run:
             self.assertEqual(windows_net.get_established_connections([10001]), [row])
         self.assertEqual(run.call_args.args[1], {"ports": [10001]})

@@ -1,9 +1,10 @@
 """
 File: proxy_tool/checker.py
-Ngày cập nhật: 2026-12-03
+Ngày cập nhật: 2026-12-04
 Chức năng: Kiểm tra từng proxy HTTP / SOCKS5 có ra Internet bằng đúng IPv6 đã gán hay không.
   TCP: gửi request HTTP (không TLS, tránh lỗi chứng chỉ) tới dịch vụ trả về IP người gọi (api64.ipify.org).
   UDP (SOCKS5): UDP ASSOCIATE rồi gửi STUN Binding Request tới máy chủ STUN IPv6 -> nhận lại IP đi ra.
+  Kết nối vào proxy mở từ dải cổng nguồn kiểm tra (self_ports) để trang danh sách không tính là "đang dùng".
   Chỉ dùng thư viện chuẩn: tự cài đặt SOCKS5 (RFC 1928), user/pass (RFC 1929), STUN (RFC 5389).
 Các hàm / class chính:
   - build_jobs(state): danh sách (loại, cổng, IPv6 mong đợi) cần kiểm tra theo file trạng thái
@@ -29,6 +30,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from . import self_ports
 from .proxy_config import ProxyEntry
 
 TARGET_HOST = "api64.ipify.org"
@@ -125,7 +127,7 @@ def fetch_ip_via_http_proxy(
     target_host: str = TARGET_HOST, target_port: int = TARGET_PORT, timeout: float = 15.0,
 ) -> str:
     auth = _basic_token(user, password) if user else ""
-    with socket.create_connection((proxy_host, proxy_port), timeout=timeout) as sock:
+    with self_ports.connect(proxy_host, proxy_port, timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall(build_request(target_host, target_port, absolute=True, proxy_auth=auth))
         status, body = parse_http_response(_recv_all(sock))
@@ -245,7 +247,7 @@ def fetch_ip_via_socks5_udp(
     stun_servers: tuple[tuple[str, int], ...] = STUN_SERVERS, timeout: float = 5.0, attempts: int = 3,
 ) -> str:
     """Gửi STUN qua SOCKS5 UDP, trả về IP đi ra mà máy chủ STUN nhìn thấy."""
-    with socket.create_connection((proxy_host, proxy_port), timeout=timeout) as control:
+    with self_ports.connect(proxy_host, proxy_port, timeout=timeout) as control:
         control.settimeout(timeout)
         relay_host, relay_port = socks5_udp_associate(control, user, password)
         if relay_host in ("0.0.0.0", "::"):
@@ -276,7 +278,7 @@ def fetch_ip_via_socks5(
     proxy_host: str, proxy_port: int, user: str = "", password: str = "",
     target_host: str = TARGET_HOST, target_port: int = TARGET_PORT, timeout: float = 15.0,
 ) -> str:
-    with socket.create_connection((proxy_host, proxy_port), timeout=timeout) as sock:
+    with self_ports.connect(proxy_host, proxy_port, timeout=timeout) as sock:
         sock.settimeout(timeout)
         socks5_handshake(sock, target_host, target_port, user, password)
         sock.sendall(build_request(target_host, target_port, absolute=False))

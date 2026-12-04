@@ -1,8 +1,9 @@
 """
 File: tests/test_proxy_usage.py
-Ngày cập nhật: 2026-12-01
+Ngày cập nhật: 2026-12-04
 Chức năng: Test xác định tình trạng sử dụng proxy (proxy_tool.proxy_usage): đọc dòng log 3proxy, giờ UTC,
-  bỏ lượt của chính máy phát proxy, chỉ đọc phần log mới, dòng ghi dở, giới hạn dung lượng, lọc kết nối đang mở.
+  bỏ lượt của chính máy phát proxy, chỉ đọc phần log mới, dòng ghi dở, giới hạn dung lượng, lọc kết nối đang mở;
+  giả lập chạy chung máy (NAT) vẫn tính là dùng, chỉ bỏ lượt kiểm tra (cổng nguồn trong dải self_ports) + log cũ trước mốc.
 """
 import tempfile
 import unittest
@@ -17,13 +18,20 @@ LAN_IP = "192.168.0.174"
 PHONE = "192.168.0.50"
 
 
-def log_line(time_text: str, port: int, client: str = PHONE, code: str = "00000", user: str = "u") -> bytes:
-    return f"{time_text}.123 {port} {code} {user} {client}:50123 [2001:db8::1]:443 10 20 0 CONNECT\n".encode("ascii")
+CHECK_PORT = 40123   # cổng nguồn trong dải kiểm tra (self_ports)
+APP_PORT = 50123     # cổng tạm thời của Windows (giả lập / máy khác)
+
+
+def log_line(time_text: str, port: int, client: str = PHONE, code: str = "00000", user: str = "u",
+             client_port: int = APP_PORT) -> bytes:
+    return f"{time_text}.123 {port} {code} {user} {client}:{client_port} [2001:db8::1]:443 10 20 0 CONNECT\n".encode("ascii")
 
 
 class ParseTest(unittest.TestCase):
     def test_valid_line(self):
-        self.assertEqual(parse_log_line(log_line("261123081546", 10004)), ("261123081546", 10004, PHONE))
+        self.assertEqual(parse_log_line(log_line("261123081546", 10004)), ("261123081546", 10004, PHONE, APP_PORT))
+        self.assertEqual(parse_log_line(b"261123081546.1 10004 00000 u [2001:db8::5]:40001 [2001:db8::1]:443 1 2 0 C\n"),
+                         ("261123081546", 10004, "2001:db8::5", 40001))
         self.assertIsNotNone(parse_log_line(log_line("261123081546", 10004, user="-")))
 
     def test_rejected_clients_are_not_usage(self):
@@ -55,6 +63,30 @@ class UsageLogReaderTest(unittest.TestCase):
         used, complete = UsageLogReader(self.dir).last_used({LAN_IP})
         self.assertTrue(complete)
         self.assertEqual(used, {10001: datetime(2026, 11, 23, 8, 0, 0, tzinfo=timezone.utc)})
+
+    def test_same_machine_app_counts_but_project_checks_do_not(self):
+        self.log.write_bytes(
+            log_line("261204090000", 10001, client=LAN_IP, client_port=CHECK_PORT)      # mốc: lượt kiểm tra đầu tiên
+            + log_line("261204080000", 10002, client=LAN_IP)                            # log cũ, trước mốc -> bỏ
+            + log_line("261204090000", 10003, client=LAN_IP)                            # cùng giờ mốc -> bỏ (không chắc)
+            + log_line("261204091000", 10004, client=LAN_IP)                            # giả lập sau mốc -> tính
+            + log_line("261204092000", 10004, client=LAN_IP, client_port=CHECK_PORT)    # kiểm tra sau đó -> không đè
+            + log_line("261204093000", 10005, client=PHONE, client_port=CHECK_PORT)     # máy khác trùng dải -> vẫn tính
+            + log_line("261204094000", 10006, client="127.0.0.1")                       # không có mốc -> bỏ như cũ
+        )
+        used, _ = UsageLogReader(self.dir).last_used({LAN_IP, "127.0.0.1"})
+        self.assertEqual(used, {
+            10004: datetime(2026, 12, 4, 9, 10, 0, tzinfo=timezone.utc),
+            10005: datetime(2026, 12, 4, 9, 30, 0, tzinfo=timezone.utc),
+        })
+
+    def test_marker_found_in_later_read(self):
+        reader = UsageLogReader(self.dir)
+        self.log.write_bytes(log_line("261204091000", 10004, client=LAN_IP))
+        self.assertEqual(reader.last_used({LAN_IP})[0], {})  # chưa có mốc -> chưa tính
+        with open(self.log, "ab") as handle:
+            handle.write(log_line("261204090000", 10001, client=LAN_IP, client_port=CHECK_PORT))
+        self.assertEqual(set(reader.last_used({LAN_IP})[0]), {10004})
 
     def test_reads_only_new_lines_and_waits_for_partial_line(self):
         reader = UsageLogReader(self.dir)
@@ -105,12 +137,24 @@ class ConnectedPortsTest(unittest.TestCase):
     def test_only_other_machines_on_lan_ip(self):
         connections = [
             {"port": 10001, "local": LAN_IP, "remote": PHONE},
-            {"port": 10002, "local": LAN_IP, "remote": LAN_IP},
+            {"port": 10002, "local": LAN_IP, "remote": LAN_IP},  # thiếu cổng nguồn -> bỏ như cũ
             {"port": 10003, "local": "127.0.0.1", "remote": "127.0.0.1"},
             {"port": 10004, "local": "10.8.0.2", "remote": PHONE},
             {"port": 10005, "local": "lỗi", "remote": ""},
         ]
         self.assertEqual(find_connected_ports(connections, LAN_IP), {10001})
+
+    def test_same_machine_app_counts_but_project_checks_do_not(self):
+        connections = [
+            {"port": 10001, "local": LAN_IP, "remote": LAN_IP, "remote_port": APP_PORT},    # giả lập NAT
+            {"port": 10002, "local": LAN_IP, "remote": LAN_IP, "remote_port": CHECK_PORT},  # watchdog / check_proxy
+            {"port": 10003, "local": LAN_IP, "remote": LAN_IP, "remote_port": 40000},
+            {"port": 10004, "local": LAN_IP, "remote": LAN_IP, "remote_port": 40999},
+            {"port": 10005, "local": LAN_IP, "remote": LAN_IP, "remote_port": 41000},
+            {"port": 10006, "local": LAN_IP, "remote": PHONE, "remote_port": CHECK_PORT},   # máy khác trùng dải
+            {"port": 10007, "local": "127.0.0.1", "remote": "127.0.0.1", "remote_port": APP_PORT},
+        ]
+        self.assertEqual(find_connected_ports(connections, LAN_IP), {10001, 10005, 10006})
 
 
 if __name__ == "__main__":
